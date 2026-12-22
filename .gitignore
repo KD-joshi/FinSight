@@ -79,5 +79,5 @@ query_cache.json
 docs/
 PROJECT_CONTEXT.md
 task.md
-test_*.py
+/test_*.py
 scripts/cleanup_job.py

@@ -7,13 +7,13 @@ and document ingestion using namespaces to prevent collision.
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from langchain_core.documents import Document
 from langchain_pinecone import PineconeVectorStore
 
-from config.settings import settings
-from src.finsight.utils.embeddings import get_embeddings
+from finsight.config import settings
+from finsight.utils.embeddings import get_embeddings
 from finsight.utils.query_cache import query_cache
 
 logger = logging.getLogger(__name__)
@@ -137,7 +137,7 @@ def similarity_search(
     namespace: str,
     *,
     k: int = 0,
-    filter_metadata: Optional[dict[str, Any]] = None,
+    filter_metadata: dict[str, Any] | None = None,
 ) -> list[Document]:
     """Search for documents similar to the query.
 

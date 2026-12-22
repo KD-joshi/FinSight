@@ -12,7 +12,7 @@ Pipeline
 
 Usage::
 
-    from src.finsight.ingestion.document_processor import process_filing_directory
+    from finsight.ingestion.document_processor import process_filing_directory
 
     docs = process_filing_directory(Path("data/raw/sec-edgar-filings/AAPL/10-K"))
 """
@@ -22,12 +22,12 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from config.settings import settings
+from finsight.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -175,10 +175,10 @@ def _fallback_parse(file_path: Path) -> str:
 
 def chunk_document(
     text: str,
-    metadata: Optional[dict[str, Any]] = None,
+    metadata: dict[str, Any] | None = None,
     *,
-    chunk_size: Optional[int] = None,
-    chunk_overlap: Optional[int] = None,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> list[Document]:
     """Split text into overlapping chunks with attached metadata.
 
@@ -275,8 +275,9 @@ def _extract_metadata_from_path(file_path: Path) -> dict[str, Any]:
     # Walk up the path looking for "sec-edgar-filings"
     try:
         idx = parts.index("sec-edgar-filings")
+        metadata["type"] = "sec_filing"
         if idx + 1 < len(parts):
-            metadata["ticker"] = parts[idx + 1]
+            metadata["ticker"] = parts[idx + 1].upper()
         if idx + 2 < len(parts):
             metadata["filing_type"] = parts[idx + 2]
         if idx + 3 < len(parts):
@@ -290,7 +291,7 @@ def _extract_metadata_from_path(file_path: Path) -> dict[str, Any]:
     return metadata
 
 
-def _extract_fiscal_year(text: str) -> Optional[str]:
+def _extract_fiscal_year(text: str) -> str | None:
     """Try to extract fiscal year from document text."""
     match = _FISCAL_YEAR_PATTERN.search(text[:5000])  # Search near the top
     if match:
@@ -305,9 +306,9 @@ def _extract_fiscal_year(text: str) -> Optional[str]:
 def process_filing_directory(
     dir_path: Path,
     *,
-    extra_metadata: Optional[dict[str, Any]] = None,
-    chunk_size: Optional[int] = None,
-    chunk_overlap: Optional[int] = None,
+    extra_metadata: dict[str, Any] | None = None,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> list[Document]:
     """Process all supported files in a directory into chunked Documents.
 
@@ -391,10 +392,10 @@ def process_filing_directory(
 
 
 def process_all_tickers(
-    raw_dir: Optional[Path] = None,
+    raw_dir: Path | None = None,
     *,
-    tickers: Optional[list[str]] = None,
-    filing_types: Optional[list[str]] = None,
+    tickers: list[str] | None = None,
+    filing_types: list[str] | None = None,
 ) -> list[Document]:
     """Process filings for all (or specified) tickers in the raw data dir.
 

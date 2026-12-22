@@ -1,58 +1,61 @@
-# FinSight — Agentic RAG for Financial Intelligence
+# FinSight — Agentic RAG for Financial Research
 
-> Agentic RAG system for diverse financial research, powered by LangGraph, Pinecone, and multi-tier LLMs.
+> General financial research assistant powered by LangGraph, Pinecone Serverless, and multi-tier LLMs — with built-in SEC EDGAR filing ingestion, custom document upload, and human-in-the-loop web research.
 
-FinSight is an autonomous research assistant designed to answer complex financial queries. It can research any finance-related question by drawing from a diverse database of corporate reports, SEC filings, live web articles, and custom user-uploaded documents. It uses an agentic workflow to formulate multi-step plans, verify answers, and autonomously browse the web when internal documents are insufficient.
+FinSight answers broad financial research questions across equities, macro/market concepts, corporate strategy, valuation, user-uploaded PDFs/spreadsheets, live web research, and SEC filings (`10-K`, `10-Q`). It uses a Corrective RAG (CRAG) workflow in LangGraph to route queries, decompose complex comparisons, rerank candidates, verify draft answers against retrieved context, and pause for human consent before browsing the web.
 
-## ✨ Features
-- **Agentic Orchestration:** Uses LangGraph to dynamically route queries, formulate research plans, and self-reflect to ensure accuracy.
-- **Autonomous Web Search:** If local knowledge is insufficient, the agent asks for consent, searches the web via Tavily, parses PDFs via LlamaParse, and ingests them into the local database on the fly.
-- **Multi-Tier LLM Fallback:** Built-in fallback system (Groq → Gemini → Cohere) to maintain availability even during API rate limits.
-- **Hybrid Retrieval System:** Combines Pinecone Serverless vector search with a local Flashrank cross-encoder for context retrieval.
-- **Self-Grading & Hallucination Checks:** Every generated answer is graded against the retrieved context before being shown to the user.
+## Features
 
-### Overview & Capabilities
-- **What it does**: FinSight is a specialized Agentic RAG (Retrieval-Augmented Generation) search engine that answers finance-related questions for any company or topic by leveraging AI search capabilities.
-- **Accurate Insights**: To ensure precision and prevent hallucinations, it exclusively answers queries using real, scraped financial data securely stored in a Pinecone vector database.
-- **Custom Document Analysis**: Users can easily upload their own personal or proprietary financial documents to securely query and extract insights from their private data.
+- **Agentic Orchestration (LangGraph):** Routes queries (`simple`, `complex`, `out_of_domain`, `explicit_web_search`), condenses multi-turn follow-ups, plans sub-queries, reranks candidates, and verifies drafts before committing them to chat history.
+- **General Finance + SEC EDGAR:** Supports broad financial research as well as dedicated SEC EDGAR downloading (`sec_downloader`) and filing ingestion (`ingest`).
+- **Human-in-the-Loop Web Search:** When internal context is insufficient, the agent pauses via LangGraph `interrupt`, asks for confirmation, searches via Tavily, parses PDFs with LlamaParse, ingests chunks into Pinecone, and loops back to retrieval.
+- **Multi-Tier LLM Fallback:** Automatic provider waterfall (`Groq → Gemini → Cohere`) across all internal and generation chains, including skipping unconfigured providers.
+- **Session-Scoped Query Cache:** SQLite-backed revision-aware cache invalidated on document ingestion and config/prompt fingerprint changes (with Postgres/Redis migration planned for Phase 2).
+- **Document Retrieval:** Currently uses **Pinecone Serverless dense vector search + local FlashRank cross-encoder reranking**. *(In-memory BM25 is present in `retriever.py` but inactive when `documents=[]`; Pinecone-native hybrid retrieval is scheduled for Phase 3.)*
 
-## 🏗️ Architecture
+## Architecture
 
 ```text
-User Query → Router → Planner → Hybrid Retriever (Pinecone + BM25) → Cross-Encoder Reranker (Flashrank) → Grader → [Rewriter loop / Web Search] → Generator → Cited Answer
+User Query → Condense → Router → [Planner] → Retriever (Pinecone Dense) → FlashRank Reranker
+    → Generator (draft_generation) → Verifier (context + completeness)
+        ├─ pass → Finalize (commit to chat_history + cache) → Cited Answer
+        └─ fail → Rewriter loop → [HITL Consent → Tavily / LlamaParse → Pinecone]
 ```
 
-## 🛠️ Tech Stack
+## Tech Stack
 
 | Layer | Tool |
 |-------|------|
-| **LLM Inference** | Groq (`gpt-oss-120b`), Gemini Flash, Cohere (3-tier fallback) |
-| **Embeddings** | HuggingFace (`all-MiniLM-L6-v2`) |
+| **LLM Inference** | Groq, Google Gemini, Cohere (3-tier fallback) |
+| **Embeddings** | HuggingFace (`all-MiniLM-L6-v2`, 384-d, 256-token window) |
 | **Vector DB** | Pinecone Serverless |
-| **Orchestration** | LangGraph |
-| **RAG Pipeline** | LangChain |
-| **Document Parsing** | LlamaParse |
+| **Reranking** | FlashRank (local cross-encoder) |
+| **Orchestration** | LangGraph + LangChain |
+| **Document Parsing** | LlamaParse (uploads & web PDFs), optional `docling` extra |
 | **Web Search** | Tavily API |
 | **Observability** | LangSmith |
 | **API Backend** | FastAPI |
 | **Frontend UI** | Next.js (React, TypeScript) |
 
-## 📦 Setup
+## Setup
 
 ```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
+# Create virtual environment (Python 3.12 recommended)
+python3.12 -m venv .venv
+source .venv/bin/activate  # Linux/Mac
 
-# Install dependencies
-pip install -r requirements.txt
+# Install package in editable mode (plus eval and dev extras)
+pip install -e ".[eval,dev]"
 
-# Set up environment variables
+# Optional heavy local parser
+# pip install -e ".[parsing]"
+
+# Configure environment variables
 cp .env.example .env
-# Fill in your API keys in the `.env` file
+# Fill in your API keys in .env
 ```
 
-## 🔑 Required API Keys
+## Required API Keys
 
 1. **Groq**: https://console.groq.com
 2. **Google AI Studio**: https://aistudio.google.com
@@ -61,34 +64,42 @@ cp .env.example .env
 5. **Tavily**: https://tavily.com
 6. **LlamaParse**: https://cloud.llamaindex.ai
 
-## 🚀 Quick Start
+## Quick Start
 
 ```bash
-# Ingest initial SEC filings (Optional, system can fetch on the fly)
+# Create Pinecone index (dimension sourced from settings.embedding_dimension = 384)
+python scripts/init_pinecone.py
+
+# Download and ingest SEC filings into the shared corpus namespace (default: sec_filings)
 python -m finsight.ingestion.sec_downloader --tickers AAPL TSLA GOOGL
+python -m finsight.ingestion.ingest --tickers AAPL TSLA GOOGL --namespace sec_filings
 
-# Run the RAG API backend
-python -m finsight.main
+# Run the FastAPI backend
+uvicorn finsight.api.main:app --reload --port 8000
 
-# Generate Synthetic Evaluation Dataset
-PYTHONPATH=.:src python src/finsight/evaluation/generate_dataset.py
+# Run the interactive CLI (Pinecone + LangGraph)
+python -m finsight.main --namespace sec_filings
 
-# Run LangSmith evaluation suite
-PYTHONPATH=.:src python src/finsight/evaluation/langsmith_eval.py
+# Run unit tests
+pytest
+
+# Evaluation scripts
+python -m finsight.evaluation.generate_dataset --namespace sec_filings
+python -m finsight.evaluation.langsmith_eval
 ```
 
-## 📊 Evaluation Results
+## Evaluation Status
 
-Our multi-tier agentic architecture (Pinecone + LlamaParse + Flashrank) was evaluated against a suite of highly complex, multi-hop financial queries using RAGAS.
+The committed baseline file [evaluation_results.csv](data/eval/evaluation_results.csv) currently contains **3 rows** (and [synthetic_eval_dataset.csv](data/eval/synthetic_eval_dataset.csv) contains **5 Tesla-only rows**), with incomplete RAGAS metrics:
 
-| Metric | Score | Description |
-|--------|-------|-------------|
-| **Answer Relevancy** | **89.3%** | Evaluates how directly the generated answer addresses the user's query, avoiding tangential information. |
-| **Faithfulness** | **98.2%** | Measures the factual consistency of the generated answer against the retrieved documents (minimizes hallucinations). |
-| **Context Precision** | **95.5%** | Evaluates whether all of the ground-truth relevant items present in the contexts are ranked higher than irrelevant ones. |
+| Metric | Measured Baseline (`evaluation_results.csv`) | Non-Null Rows | Notes |
+|--------|----------------------------------------------|---------------|-------|
+| **Answer Relevancy** | `0.8932` (mean) | `2 / 3` | `[0.9606, NaN, 0.8258]` |
+| **Faithfulness** | `NaN` | `0 / 3` | Not yet populated |
+| **Context Precision** | `NaN` | `0 / 3` | Not yet populated |
 
-*(Note: Faithfulness and Context Precision reflect post-reranker synthesis scores, achieving high accuracy due to our autonomous web-search fallback and LlamaParse chunking).*
+Previous README figures for Faithfulness (`98.2%`) and Context Precision (`95.5%`) were removed because they were not backed by the committed evaluation output. A versioned golden evaluation suite with `<5%` `NaN` gating, numeric exactness checks, and citation validity scoring is scheduled in Phase 6 of the reinvention plan.
 
-## 📝 License
+## License
 
 MIT

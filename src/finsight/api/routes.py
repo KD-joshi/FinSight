@@ -1,17 +1,26 @@
-import time
 import logging
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
-
-from finsight.api.schemas import ChatRequest, ChatResponse, SourceDocument, ConsentRequest, SessionInfo, SessionHistoryResponse, MessageInfo
-from finsight.api.dependencies import get_rag_agent
-from langgraph.types import Command
 import sqlite3
+import time
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from langgraph.types import Command
+
+from finsight.api.dependencies import get_rag_agent
+from finsight.api.schemas import (
+    ChatRequest,
+    ChatResponse,
+    ConsentRequest,
+    MessageInfo,
+    SessionHistoryResponse,
+    SessionInfo,
+    SourceDocument,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
 
-def _format_chat_response(result: dict, start_time: float, requires_consent: bool = False, interrupt_payload: str = None) -> ChatResponse:
+def _format_chat_response(result: dict, start_time: float, requires_consent: bool = False, interrupt_payload: str | None = None) -> ChatResponse:
     if requires_consent:
         return ChatResponse(
             answer=interrupt_payload or "For this question I would have to surf the web and collate info. Should I proceed?",
@@ -96,12 +105,13 @@ async def chat_resume_endpoint(request: ConsentRequest, agent=Depends(get_rag_ag
 @router.post("/upload")
 async def upload_document(file: UploadFile = File(...), thread_id: str = Form(...)):
     """Upload a document, parse with LlamaParse, chunk, and ingest into Pinecone."""
-    import tempfile
     import os
-    from finsight.ingestion.document_processor import chunk_document
-    from finsight.ingestion.vector_store import get_vector_store
+    import tempfile
+
     from llama_parse import LlamaParse
-    from config.settings import settings
+
+    from finsight.config import settings
+    from finsight.ingestion.document_processor import chunk_document
     
     ext = os.path.splitext(file.filename)[1].lower()
     allowed_exts = {".pdf", ".xlsx", ".csv"}
@@ -176,7 +186,7 @@ async def list_sessions(agent=Depends(get_rag_agent)):
             ))
             
         return sessions
-    except Exception as e:
+    except Exception:
         logger.exception("Error fetching sessions")
         raise HTTPException(status_code=500, detail="Failed to fetch sessions")
 
@@ -197,6 +207,6 @@ async def get_session_history(thread_id: str, agent=Depends(get_rag_agent)):
             formatted_messages.append(MessageInfo(role=role, content=msg.content))
             
         return SessionHistoryResponse(thread_id=thread_id, messages=formatted_messages)
-    except Exception as e:
+    except Exception:
         logger.exception("Error fetching session history")
         raise HTTPException(status_code=500, detail="Failed to fetch session history")

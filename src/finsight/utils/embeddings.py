@@ -9,7 +9,7 @@ Default model: ``all-MiniLM-L6-v2`` (384 dimensions).
 
 Usage::
 
-    from src.finsight.utils.embeddings import get_embeddings
+    from finsight.utils.embeddings import get_embeddings
 
     embeddings = get_embeddings()
     vector = embeddings.embed_query("What was Apple's revenue in 2024?")
@@ -18,21 +18,20 @@ Usage::
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from langchain_huggingface import HuggingFaceEmbeddings
 
-from config.settings import settings
+from finsight.config import settings
 
 logger = logging.getLogger(__name__)
 
 # ── Module-level cache ───────────────────────────────────────────────
-_cached_embeddings: Optional[HuggingFaceEmbeddings] = None
+_cached_embeddings: HuggingFaceEmbeddings | None = None
 
 
 def get_embeddings(
     *,
-    model: Optional[str] = None,
+    model: str | None = None,
 ) -> HuggingFaceEmbeddings:
     """Return a configured HuggingFace embedding model.
 

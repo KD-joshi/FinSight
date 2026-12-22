@@ -5,7 +5,7 @@ of tickers and saves them into a structured ``data/raw/`` directory.
 
 Usage (programmatic)::
 
-    from src.finsight.ingestion.sec_downloader import download_filings
+    from finsight.ingestion.sec_downloader import download_filings
 
     paths = download_filings(
         tickers=["AAPL", "MSFT"],
@@ -15,7 +15,7 @@ Usage (programmatic)::
 
 Usage (CLI)::
 
-    python -m src.finsight.ingestion.sec_downloader \\
+    python -m finsight.ingestion.sec_downloader \\
         --tickers AAPL MSFT \\
         --filings 10-K 10-Q \\
         --num 3
@@ -26,13 +26,13 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
-from typing import Optional, Sequence
 
 from sec_edgar_downloader import Downloader
 
-from config.settings import settings
+from finsight.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +43,11 @@ DEFAULT_FILING_TYPES: list[str] = ["10-K", "10-Q"]
 def download_filings(
     tickers: Sequence[str],
     *,
-    filing_types: Optional[Sequence[str]] = None,
+    filing_types: Sequence[str] | None = None,
     num_filings: int = 5,
-    output_dir: Optional[Path] = None,
-    after_date: Optional[date] = None,
-    before_date: Optional[date] = None,
+    output_dir: Path | None = None,
+    after_date: date | None = None,
+    before_date: date | None = None,
 ) -> list[Path]:
     """Download SEC filings for the given tickers.
 
@@ -133,7 +133,7 @@ def download_filings(
     return downloaded_paths
 
 
-def list_downloaded_filings(output_dir: Optional[Path] = None) -> dict[str, list[Path]]:
+def list_downloaded_filings(output_dir: Path | None = None) -> dict[str, list[Path]]:
     """List all previously downloaded filings grouped by ticker.
 
     Parameters

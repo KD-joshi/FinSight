@@ -1,17 +1,16 @@
 import logging
 import os
 import tempfile
-import requests
-from urllib.parse import urlparse
-from typing import Optional
 
-from tavily import TavilyClient
+import requests
+from langchain_core.documents import Document
 from llama_parse import LlamaParse
-from config.settings import settings
+from tavily import TavilyClient
+
+from finsight.config import settings
 from finsight.ingestion.document_processor import chunk_document
 from finsight.ingestion.vector_store import get_vector_store
 from finsight.utils.query_cache import query_cache
-from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +54,7 @@ def surf_and_ingest(query: str, namespace: str = "finsight", extra_metadata: dic
             if url and "sec.gov/Archives/edgar/data/" in url and (url.endswith("-index.htm") or url.endswith("-index.html")):
                 try:
                     import re
-                    logger.info(f"Detecting SEC EDGAR index page. Fetching actual filing link...")
+                    logger.info("Detecting SEC EDGAR index page. Fetching actual filing link...")
                     # Add User-Agent because sec.gov blocks requests without a specific format
                     headers = {"User-Agent": "FinSight App (finsight@example.com)"}
                     idx_resp = requests.get(url, headers=headers, timeout=10)

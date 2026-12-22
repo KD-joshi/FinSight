@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from config.settings import settings
+from finsight.config import settings
 
 logger = logging.getLogger(__name__)
 

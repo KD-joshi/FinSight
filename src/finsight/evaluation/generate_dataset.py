@@ -1,79 +1,118 @@
-"""Generate a synthetic gold-standard evaluation dataset.
+"""Generate a synthetic evaluation dataset from Pinecone document chunks.
 
-This script fetches a random subset of ingested SEC document chunks
-from Qdrant and uses our Groq LLM to automatically generate diverse,
-realistic financial questions and their ground-truth answers.
+Uses Pinecone's ``list()`` and ``fetch()`` APIs (rather than a degenerate
+zero vector similarity query) to sample real ingested chunks and generate
+diverse financial Q&A pairs.
 """
 
 from __future__ import annotations
 
-import logging
+import argparse
 import json
-from pathlib import Path
+import logging
+from typing import Any
 
 import pandas as pd
-from dotenv import load_dotenv
-from pinecone import Pinecone
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from pinecone import Pinecone
 
-from config.settings import settings
-from finsight.utils.llm_provider import get_llm
+from finsight.config import settings
+from finsight.utils.llm_provider import get_llm_with_fallback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logger = logging.getLogger("eval_dataset_gen")
 
+_FETCH_BATCH_SIZE = 100
 
-def fetch_sample_documents(limit: int = 50) -> list[Document]:
-    logger.info(f"Connecting to Pinecone to fetch {limit} sample documents...")
-    pc = Pinecone(api_key=settings.pinecone_api_key)
-    index = pc.Index(settings.pinecone_index_name)
 
-    # Fetch a random vector or just query with a dummy vector to get points
-    # Since we just need text chunks, we can query with zeros.
-    dummy_vector = [0.0] * 384 # MiniLM-L6-v2 dimension
-    
-    response = index.query(
-        vector=dummy_vector,
-        top_k=limit,
-        include_metadata=True,
-        namespace="finsight" # default testing namespace
+def fetch_sample_documents(
+    limit: int = 50,
+    *,
+    namespace: str | None = None,
+    index: Any | None = None,
+) -> list[Document]:
+    """Sample documents from Pinecone using ``list()`` + ``fetch()``."""
+    target_namespace = namespace or settings.default_corpus_namespace
+    logger.info(
+        "Connecting to Pinecone namespace '%s' to fetch up to %d sample documents...",
+        target_namespace,
+        limit,
     )
 
-    documents = []
-    for match in response.matches:
-        metadata = match.metadata or {}
-        page_content = metadata.get("text", "")
-        if len(page_content) < 300:
-            continue
-        documents.append(Document(page_content=page_content, metadata=metadata))
+    if index is None:
+        if not settings.has_pinecone_config():
+            raise ValueError("PINECONE_API_KEY is not configured.")
+        pc = Pinecone(api_key=settings.pinecone_api_key)
+        index = pc.Index(settings.pinecone_index_name)
 
-    logger.info(f"Fetched {len(documents)} valid documents for generation.")
+    vector_ids: list[str] = []
+    for page in index.list(namespace=target_namespace, limit=limit):
+        if isinstance(page, str):
+            vector_ids.append(page)
+        else:
+            vector_ids.extend(list(page))
+        if len(vector_ids) >= limit:
+            vector_ids = vector_ids[:limit]
+            break
+
+    if not vector_ids:
+        logger.warning("No vector IDs found in namespace '%s'.", target_namespace)
+        return []
+
+    documents: list[Document] = []
+    for start in range(0, len(vector_ids), _FETCH_BATCH_SIZE):
+        batch_ids = vector_ids[start : start + _FETCH_BATCH_SIZE]
+        fetched = index.fetch(ids=batch_ids, namespace=target_namespace)
+        vectors = getattr(fetched, "vectors", None) or (
+            fetched.get("vectors", {}) if isinstance(fetched, dict) else {}
+        )
+        for vec_id, vec_data in vectors.items():
+            metadata = dict(
+                getattr(vec_data, "metadata", None)
+                or (vec_data.get("metadata", {}) if isinstance(vec_data, dict) else {})
+            )
+            page_content = str(metadata.get("text") or metadata.get("page_content") or "")
+            if len(page_content) < 300:
+                continue
+            metadata.setdefault("vector_id", vec_id)
+            documents.append(Document(page_content=page_content, metadata=metadata))
+
+    logger.info("Fetched %d valid documents for generation.", len(documents))
     return documents
 
 
-def generate_dataset(num_questions: int = 20) -> None:
-    docs = fetch_sample_documents(limit=50)
+def generate_dataset(num_questions: int = 20, *, namespace: str | None = None) -> None:
+    """Generate and persist a synthetic evaluation CSV dataset."""
+    docs = fetch_sample_documents(limit=max(num_questions * 3, 50), namespace=namespace)
     if not docs:
         logger.error("No documents fetched. Aborting.")
         return
 
-    logger.info("Initializing Groq LLM for question generation...")
-    from dotenv import dotenv_values
-    env_vars = dotenv_values(".env")
-    llm = get_llm()
+    logger.info("Initializing LLM for question generation...")
+    llm = get_llm_with_fallback()
 
     prompt = ChatPromptTemplate.from_messages([
-        ("system", "You are an expert financial analyst. Read the following SEC filing extract and generate ONE complex, realistic question that an investor might ask, which can be answered strictly using this text. \n\nIMPORTANT: Vary the type of question you ask! Do not just ask for basic facts. Randomly choose to ask for:\n- Numerical extractions (e.g. 'What was the exact revenue in Q3?')\n- Risk assessments (e.g. 'What are the primary supply chain risks mentioned?')\n- Strategic implications (e.g. 'How does the company plan to tackle AI integration?')\n- Comparative analysis (if multiple years are mentioned).\n\nProvide the ground-truth answer as well."),
-        ("human", "Context:\n{context}\n\nRespond in JSON format with two keys: 'question' and 'ground_truth'.")
+        (
+            "system",
+            "You are an expert financial analyst. Read the following financial document extract "
+            "and generate ONE complex, realistic question that an investor or analyst might ask, "
+            "answerable strictly using this text.\n\n"
+            "Vary the question type across:\n"
+            "- Numerical extractions (exact figures, periods, units)\n"
+            "- Risk assessments\n"
+            "- Strategic implications\n"
+            "- Comparative analysis (when multiple periods or entities appear)\n\n"
+            "Respond in JSON format with exactly two keys: 'question' and 'ground_truth'.",
+        ),
+        ("human", "Context:\n{context}"),
     ])
-    
-    chain = prompt | llm | JsonOutputParser()
 
-    dataset = []
-    logger.info(f"Generating {num_questions} synthetic test questions...")
-    
+    chain = prompt | llm | JsonOutputParser()
+    dataset: list[dict[str, str]] = []
+
+    logger.info("Generating %d synthetic test questions...", num_questions)
     for i, doc in enumerate(docs[:num_questions]):
         try:
             result = chain.invoke({"context": doc.page_content})
@@ -81,22 +120,28 @@ def generate_dataset(num_questions: int = 20) -> None:
                 "question": result["question"],
                 "ground_truth": result["ground_truth"],
                 "context": doc.page_content,
-                "metadata": json.dumps(doc.metadata)
+                "metadata": json.dumps(doc.metadata),
             })
-            logger.info(f"Generated question {i+1}/{num_questions}")
-        except Exception as e:
-            logger.warning(f"Failed to generate for doc {i}: {e}")
+            logger.info("Generated question %d/%d", i + 1, num_questions)
+        except Exception as exc:
+            logger.warning("Failed to generate for doc %d: %s", i, exc)
 
     eval_dir = settings.project_root / "data" / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     out_path = eval_dir / "synthetic_eval_dataset.csv"
-    
+
     df = pd.DataFrame(dataset)
     df.to_csv(out_path, index=False)
-    
-    logger.info(f"Successfully generated {len(df)} questions!")
-    logger.info(f"Dataset saved to: {out_path}")
+    logger.info("Saved %d synthetic questions to %s", len(df), out_path)
 
 
 if __name__ == "__main__":
-    generate_dataset(num_questions=5)
+    parser = argparse.ArgumentParser(description="Generate synthetic FinSight evaluation dataset.")
+    parser.add_argument("--num", type=int, default=20, help="Number of questions to generate.")
+    parser.add_argument(
+        "--namespace",
+        default=settings.default_corpus_namespace,
+        help=f"Pinecone namespace to sample (default: {settings.default_corpus_namespace}).",
+    )
+    args = parser.parse_args()
+    generate_dataset(num_questions=args.num, namespace=args.namespace)

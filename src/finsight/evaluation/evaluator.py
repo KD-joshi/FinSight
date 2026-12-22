@@ -3,97 +3,85 @@
 from __future__ import annotations
 
 import logging
-import json
+import math
+import uuid
+
 import pandas as pd
 from datasets import Dataset
-
-# Langchain
-from langchain_core.documents import Document
-
-import sys
-from unittest.mock import MagicMock
-sys.modules['langchain_community.chat_models.vertexai'] = MagicMock()
-
-# RAGAS
+from langchain_core.messages import HumanMessage
 from ragas import evaluate
 from ragas.metrics import (
-    Faithfulness,
     AnswerRelevancy,
     ContextPrecision,
+    Faithfulness,
 )
 
-# App
-from config.settings import settings
 from finsight.api.dependencies import get_rag_agent
+from finsight.config import settings
 from finsight.utils.embeddings import get_embeddings
-from finsight.utils.llm_provider import get_llm
+from finsight.utils.llm_provider import get_llm_with_fallback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logger = logging.getLogger("evaluator")
 
 
-def run_evaluation() -> None:
+def run_evaluation(*, namespace: str | None = None) -> None:
     eval_dataset_path = settings.project_root / "data" / "eval" / "synthetic_eval_dataset.csv"
     if not eval_dataset_path.exists():
-        logger.error(f"Dataset not found at {eval_dataset_path}. Please run generate_dataset.py first.")
+        logger.error("Dataset not found at %s. Run generate_dataset.py first.", eval_dataset_path)
         return
 
+    target_namespace = namespace or settings.default_corpus_namespace
     logger.info("Loading test dataset...")
     df = pd.read_csv(eval_dataset_path)
-    
-    logger.info("Initializing Agent...")
-    from dotenv import dotenv_values
-    env_vars = dotenv_values(".env")
-    
-    primary_llm = get_llm()
+
+    logger.info("Initializing agent and judge models...")
+    judge_llm = get_llm_with_fallback()
     embeddings = get_embeddings()
     agent_graph = get_rag_agent()
 
-    answers = []
-    contexts_list = []
+    responses: list[str] = []
+    contexts_list: list[list[str]] = []
 
-    logger.info(f"Running agent on {len(df)} questions...")
+    logger.info("Running agent on %d questions (namespace=%s)...", len(df), target_namespace)
     for idx, row in df.iterrows():
-        question = row["question"]
-        logger.info(f"[{idx+1}/{len(df)}] Asking: {question}")
-        
+        question = str(row["question"])
+        eval_thread_id = f"eval_thread_{idx}_{uuid.uuid4()}"
+        logger.info("[%d/%d] Asking: %s", idx + 1, len(df), question)
+
         try:
-            # Run our LangGraph agent
             result = agent_graph.invoke(
                 {
                     "question": question,
-                    "max_retries": 1
+                    "session_id": target_namespace,
+                    "max_retries": 1,
+                    "chat_history": [HumanMessage(content=question)],
                 },
                 config={
                     "configurable": {
-                        "thread_id": f"eval_thread_{idx}",
-                        "skip_human_consent": True
+                        "thread_id": eval_thread_id,
+                        "skip_human_consent": True,
                     }
-                }
+                },
             )
-            
-            # The agent state outputs "generation" and "documents"
-            answers.append(result.get("generation", "No answer generated."))
-            
-            # Ragas expects a list of string contexts for each question
+            responses.append(result.get("generation", "No answer generated."))
             docs = result.get("documents", [])
             contexts_list.append([doc.page_content for doc in docs])
-            
-        except Exception as e:
-            logger.error(f"Agent failed on question {idx+1}: {e}")
-            answers.append("Error generating answer.")
+        except Exception as exc:
+            logger.error("Agent failed on question %d: %s", idx + 1, exc)
+            responses.append("Error generating answer.")
             contexts_list.append([])
 
-    # Append to dataframe
-    df["answer"] = answers
-    df["contexts"] = contexts_list
+    eval_df = pd.DataFrame({
+        "user_input": df["question"].astype(str),
+        "retrieved_contexts": contexts_list,
+        "response": responses,
+        "reference": df["ground_truth"].astype(str) if "ground_truth" in df.columns else "",
+    })
 
-    # Convert to HuggingFace Dataset (required by RAGAS)
-    dataset = Dataset.from_pandas(df)
-
+    dataset = Dataset.from_pandas(eval_df)
     logger.info("Starting RAGAS evaluation...")
-    
-    # Run evaluation
+
     result = evaluate(
         dataset,
         metrics=[
@@ -101,20 +89,27 @@ def run_evaluation() -> None:
             AnswerRelevancy(),
             ContextPrecision(),
         ],
-        llm=primary_llm,
+        llm=judge_llm,
         embeddings=embeddings,
         raise_exceptions=False,
     )
 
-    # Save results
     results_df = result.to_pandas()
     out_path = eval_dataset_path.parent / "evaluation_results.csv"
     results_df.to_csv(out_path, index=False)
-    
-    logger.info(f"Evaluation complete! Results saved to {out_path}")
-    logger.info("\nAggregate Scores:")
-    for metric_name, score in result.items():
-        logger.info(f"- {metric_name}: {score:.4f}")
+
+    logger.info("Evaluation complete! Results saved to %s", out_path)
+    logger.info("Aggregate Scores:")
+    for metric_name in ("answer_relevancy", "faithfulness", "context_precision"):
+        if metric_name not in results_df.columns:
+            continue
+        series = pd.to_numeric(results_df[metric_name], errors="coerce")
+        non_null = int(series.notna().sum())
+        mean_val = float(series.mean()) if non_null else float("nan")
+        if math.isnan(mean_val):
+            logger.info("- %s: NaN (%d/%d non-null)", metric_name, non_null, len(results_df))
+        else:
+            logger.info("- %s: %.4f (%d/%d non-null)", metric_name, mean_val, non_null, len(results_df))
 
 
 if __name__ == "__main__":

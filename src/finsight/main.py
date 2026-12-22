@@ -1,23 +1,21 @@
-"""FinSight CLI — Interactive financial document Q&A.
+"""FinSight CLI — Interactive financial research & SEC filing Q&A.
 
-Starts an interactive terminal session for querying SEC filings and
-financial documents using the agentic RAG pipeline.
+Uses Pinecone Serverless and the LangGraph Corrective RAG agent.
 
 Usage:
     python -m finsight.main
-    python -m finsight.main --collection finsight_sec_filings
+    python -m finsight.main --namespace sec_filings
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 import uuid
-from pathlib import Path
 
-from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
+from langgraph.types import Command
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.markdown import Markdown
@@ -25,11 +23,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.theme import Theme
 
-# ======================================================================
-# Constants
-# ======================================================================
-
-DEFAULT_COLLECTION = "finsight_docs"
+from finsight.config import settings
 
 BANNER = r"""
 ╔═══════════════════════════════════════════════════════════════╗
@@ -40,12 +34,11 @@ BANNER = r"""
 ║  |_|   |_|_| |_|____/|_|\__, |_| |_|\__|                    ║
 ║                          |___/                               ║
 ║                                                              ║
-║  Agentic RAG for Financial Intelligence                      ║
-║  Powered by LangGraph • Groq • Pinecone                     ║
+║  Agentic RAG for Financial Research & SEC Intelligence       ║
+║  Powered by LangGraph • Groq/Gemini/Cohere • Pinecone        ║
 ╚═══════════════════════════════════════════════════════════════╝
 """
 
-# Rich theme for consistent styling
 FINSIGHT_THEME = Theme({
     "info": "dim cyan",
     "warning": "bold yellow",
@@ -59,16 +52,8 @@ console = Console(theme=FINSIGHT_THEME)
 logger = logging.getLogger("finsight")
 
 
-# ======================================================================
-# Initialization helpers
-# ======================================================================
-
 def _setup_logging(verbose: bool = False) -> None:
-    """Configure structured logging with Rich handler.
-
-    Args:
-        verbose: If True, set log level to DEBUG; otherwise INFO.
-    """
+    """Configure structured logging with Rich handler."""
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
@@ -80,261 +65,134 @@ def _setup_logging(verbose: bool = False) -> None:
             show_path=False,
         )],
     )
-    # Quiet noisy libraries
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("qdrant_client").setLevel(logging.WARNING)
+    logging.getLogger("pinecone").setLevel(logging.WARNING)
     logging.getLogger("langchain").setLevel(logging.WARNING)
 
 
-def _load_settings() -> dict[str, str]:
-    """Load environment variables and validate required API keys.
-
-    Returns:
-        Dictionary of configuration values.
-
-    Raises:
-        SystemExit: If required API keys are missing.
-    """
-    # Load from .env file (project root)
-    env_path = Path(__file__).resolve().parents[2] / ".env"
-    load_dotenv(env_path)
-
-    required_keys = {
-        "GROQ_API_KEY": "https://console.groq.com",
-        "GOOGLE_API_KEY": "https://aistudio.google.com",
-        "PINECONE_API_KEY": "https://www.pinecone.io/",
-    }
-
-    settings: dict[str, str] = {}
+def _validate_configuration() -> None:
+    """Validate that Pinecone and at least one LLM provider are configured."""
     missing: list[str] = []
 
-    for key, signup_url in required_keys.items():
-        value = os.getenv(key, "")
-        if not value:
-            missing.append(f"  • {key} — Get it at {signup_url}")
-        settings[key] = value
+    if not settings.has_pinecone_config():
+        missing.append("  • PINECONE_API_KEY — https://app.pinecone.io")
+
+    if not (settings.has_groq_key() or settings.has_google_key() or settings.has_cohere_key()):
+        missing.append(
+            "  • At least one LLM API key (GROQ_API_KEY, GOOGLE_API_KEY, or COHERE_API_KEY)"
+        )
 
     if missing:
-        console.print("\n[error]Missing required API keys:[/error]")
-        for m in missing:
-            console.print(f"[warning]{m}[/warning]")
+        console.print("\n[error]Missing required configuration:[/error]")
+        for item in missing:
+            console.print(f"[warning]{item}[/warning]")
         console.print(
-            "\n[info]Set them in your .env file or as environment variables.[/info]"
-        )
-        console.print(
-            f"[info]Expected .env location: {env_path}[/info]\n"
+            f"\n[info]Expected .env location: {settings.project_root / '.env'}[/info]\n"
         )
         sys.exit(1)
 
 
-    return settings
-
-
-def _init_llm(settings: dict[str, str]):
-    """Initialize the primary LLM and small fallback LLM using the unified provider.
-
-    Args:
-        settings: Configuration dictionary with API keys.
-
-    Returns:
-        Tuple of (primary_llm, fallback_llm).
-    """
+def _init_llm():
+    """Initialize primary and small LLMs with 3-tier waterfall fallback."""
     from finsight.utils.llm_provider import get_llm_with_fallback
-    from config.settings import settings as global_settings
 
     primary_llm = get_llm_with_fallback()
-    logger.info("Primary LLM initialized with 3-tier waterfall fallback (Groq -> Gemini -> Cohere)")
-
-    fallback_llm = get_llm_with_fallback(max_tokens=256)
-    logger.info("Small LLM initialized with 3-tier waterfall fallback (Groq -> Gemini -> Cohere)")
-
-    return primary_llm, fallback_llm
+    small_llm = get_llm_with_fallback(max_tokens=settings.small_llm_max_tokens)
+    logger.info("LLM providers initialized with configured fallback chain.")
+    return primary_llm, small_llm
 
 
-def _init_retriever(settings: dict[str, str], collection_name: str):
-    """Initialize the hybrid retriever (Qdrant + BM25).
-
-    Connects to Qdrant Cloud, loads existing documents, and builds
-    the BM25 index.
-
-    Args:
-        settings: Configuration dictionary with API keys.
-        collection_name: Qdrant collection name.
-
-    Returns:
-        HybridRetriever instance.
-    """
-    from langchain_qdrant import QdrantVectorStore
-    from qdrant_client import QdrantClient
+def _init_retriever(namespace: str):
+    """Verify Pinecone configuration and initialize the retriever."""
     from finsight.rag.retriever import HybridRetriever
 
-    from finsight.utils.embeddings import get_embeddings
-    embeddings = get_embeddings()
+    if not settings.has_pinecone_config():
+        raise ValueError("PINECONE_API_KEY is not configured.")
 
-    # Connect to Qdrant Cloud
-    qdrant_client = QdrantClient(
-        url=settings["QDRANT_URL"],
-        api_key=settings["QDRANT_API_KEY"],
+    logger.info(
+        "Retriever configured for Pinecone index '%s' (default namespace '%s').",
+        settings.pinecone_index_name,
+        namespace,
     )
-
-    # Check if collection exists
-    collections = qdrant_client.get_collections().collections
-    collection_names = [c.name for c in collections]
-
-    if collection_name not in collection_names:
-        console.print(
-            f"\n[warning]Collection '{collection_name}' not found in Qdrant.[/warning]"
-        )
-        console.print(
-            "[info]Available collections: "
-            f"{collection_names if collection_names else '(none)'}[/info]"
-        )
-        console.print(
-            "\n[info]Run the ingestion pipeline first:[/info]"
-        )
-        console.print(
-            "  python -m finsight.ingestion.sec_downloader --tickers AAPL TSLA GOOGL\n"
-        )
-        sys.exit(1)
-
-    # Initialize vector store
-    vector_store = QdrantVectorStore(
-        client=qdrant_client,
-        collection_name=collection_name,
-        embedding=embeddings,
-    )
-    logger.info("Connected to Qdrant collection: %s", collection_name)
-
-    # Load all documents from Qdrant for BM25 index
-    # Scroll through the entire collection to build the sparse index
-    all_points = []
-    offset = None
-    scroll_limit = 100
-
-    while True:
-        points, next_offset = qdrant_client.scroll(
-            collection_name=collection_name,
-            limit=scroll_limit,
-            offset=offset,
-            with_payload=True,
-            with_vectors=False,
-        )
-        all_points.extend(points)
-
-        if next_offset is None:
-            break
-        offset = next_offset
-
-    # Convert Qdrant points to LangChain Documents
-    from langchain_core.documents import Document
-
-    documents: list[Document] = []
-    for point in all_points:
-        payload = point.payload or {}
-        page_content = payload.get("page_content", payload.get("text", ""))
-        metadata = payload.get("metadata", {})
-
-        # If metadata is stored flat in payload, extract known fields
-        if not metadata:
-            metadata = {
-                k: v for k, v in payload.items()
-                if k not in ("page_content", "text")
-            }
-
-        documents.append(Document(page_content=page_content, metadata=metadata))
-
-    logger.info("Loaded %d documents from Qdrant for BM25 index.", len(documents))
-
-    # Build hybrid retriever
-    retriever = HybridRetriever(
-        vector_store=vector_store,
-        documents=documents,
-        k=60,
-    )
-
-    return retriever
+    return HybridRetriever(documents=[], k=60)
 
 
-def _init_agent(retriever, primary_llm, fallback_llm):
-    """Build the LangGraph agentic RAG pipeline.
-
-    Args:
-        retriever: HybridRetriever instance.
-        primary_llm: Primary LLM for generation.
-        fallback_llm: Fallback LLM for grading/routing.
-
-    Returns:
-        Compiled LangGraph agent.
-    """
+def _init_agent(retriever, primary_llm, small_llm):
+    """Build the LangGraph agentic RAG pipeline."""
     from finsight.agents.graph import build_rag_agent
 
     agent = build_rag_agent(
         retriever=retriever,
         llm=primary_llm,
-        fallback_llm=fallback_llm,
+        small_llm=small_llm,
         max_retries=3,
     )
     logger.info("LangGraph agent compiled successfully.")
     return agent
 
 
-# ======================================================================
-# Interactive Q&A Loop
-# ======================================================================
+def _extract_interrupt_payload(state) -> str | None:
+    """Return the first interrupt message if the graph is paused."""
+    if not getattr(state, "next", None):
+        return None
+    interrupts = [t.interrupts for t in state.tasks if t.interrupts]
+    if interrupts and interrupts[0]:
+        return str(interrupts[0][0].value)
+    return "Should I search the web to find this information?"
 
-def _run_query(agent, question: str, thread_id: str) -> str:
-    """Run a single query through the agent pipeline.
 
-    Args:
-        agent: Compiled LangGraph agent.
-        question: User's question.
-        thread_id: Conversation thread ID for checkpointing.
-
-    Returns:
-        Generated answer string.
-    """
+def _run_query(agent, question: str, thread_id: str, namespace: str) -> str:
+    """Run a single query through the agent pipeline, handling HITL interrupts."""
     config = {"configurable": {"thread_id": thread_id}}
-
-
     initial_state = {
         "question": question,
+        "session_id": namespace,
         "max_retries": 3,
+        "chat_history": [HumanMessage(content=question)],
     }
 
     with console.status("[info]Thinking...[/info]", spinner="dots"):
         result = agent.invoke(initial_state, config=config)
 
+    state = agent.get_state(config)
+    interrupt_message = _extract_interrupt_payload(state)
+    while interrupt_message is not None:
+        console.print()
+        console.print(Panel(Markdown(interrupt_message), title="Web Search Confirmation", border_style="yellow"))
+        answer = Prompt.ask("[warning]Proceed with web search?[/warning]", choices=["y", "n"], default="n")
+        proceed = answer.lower() == "y"
+        with console.status("[info]Searching and analyzing...[/info]", spinner="dots"):
+            result = agent.invoke(Command(resume=proceed), config=config)
+        state = agent.get_state(config)
+        interrupt_message = _extract_interrupt_payload(state)
+
     return result.get("generation", "No answer generated.")
 
 
-def _interactive_loop(agent) -> None:
-    """Run the interactive Q&A loop.
-
-    Args:
-        agent: Compiled LangGraph agent.
-    """
+def _interactive_loop(agent, namespace: str) -> None:
+    """Run the interactive Q&A loop."""
     thread_id = str(uuid.uuid4())
+    active_namespace = namespace
 
     console.print(
-        "\n[info]Type your financial question below. "
+        f"\n[info]Active Pinecone namespace: '{active_namespace}'. "
         "Commands: /quit, /new (new conversation), /help[/info]\n"
     )
 
     while True:
         try:
-            question = Prompt.ask("[question]❓ Ask FinSight[/question]")
+            question = Prompt.ask("[question]Ask FinSight[/question]")
         except (KeyboardInterrupt, EOFError):
-            console.print("\n[info]Goodbye! 👋[/info]")
+            console.print("\n[info]Goodbye![/info]")
             break
 
         question = question.strip()
         if not question:
             continue
 
-        # Handle commands
         if question.lower() in ("/quit", "/exit", "/q"):
-            console.print("[info]Goodbye! 👋[/info]")
+            console.print("[info]Goodbye![/info]")
             break
 
         if question.lower() in ("/new", "/reset"):
@@ -351,56 +209,45 @@ def _interactive_loop(agent) -> None:
                 "[info]Example questions:[/info]\n"
                 "  • What was Apple's total revenue in fiscal year 2024?\n"
                 "  • Compare Tesla and Google's net income growth\n"
-                "  • What risk factors did AAPL disclose in their 10-K?\n"
-                "  • How has Microsoft's gross margin changed over the last 3 years?",
+                "  • What is Apple's current ratio vs quick ratio?\n"
+                "  • Explain how interest rate cuts affect growth stocks",
                 title="FinSight Help",
                 border_style="cyan",
             ))
             continue
 
-        # Run the query
         try:
-            answer = _run_query(agent, question, thread_id)
-
+            answer = _run_query(agent, question, thread_id, active_namespace)
             console.print()
             console.print(Panel(
                 Markdown(answer),
-                title="📊 FinSight Answer",
+                title="FinSight Answer",
                 border_style="green",
                 padding=(1, 2),
             ))
             console.print()
-
         except KeyboardInterrupt:
             console.print("\n[warning]Query cancelled.[/warning]\n")
-        except Exception as e:
+        except Exception as exc:
             logger.exception("Error processing query.")
-            console.print(f"\n[error]Error: {e}[/error]\n")
+            console.print(f"\n[error]Error: {exc}[/error]\n")
 
-
-# ======================================================================
-# Entry Point
-# ======================================================================
 
 def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments.
-
-    Returns:
-        Parsed arguments namespace.
-    """
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="FinSight — Agentic RAG for Financial Intelligence",
+        description="FinSight — Agentic RAG for Financial Research & SEC Intelligence",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  python -m finsight.main\n"
-            "  python -m finsight.main --collection my_filings --verbose\n"
+            "  python -m finsight.main --namespace sec_filings --verbose\n"
         ),
     )
     parser.add_argument(
-        "--collection",
-        default=DEFAULT_COLLECTION,
-        help=f"Qdrant collection name (default: {DEFAULT_COLLECTION})",
+        "--namespace",
+        default=settings.default_corpus_namespace,
+        help=f"Pinecone namespace to query (default: {settings.default_corpus_namespace})",
     )
     parser.add_argument(
         "--verbose", "-v",
@@ -414,32 +261,26 @@ def main() -> None:
     """Main entry point for the FinSight CLI."""
     args = parse_args()
 
-    # Setup
     _setup_logging(verbose=args.verbose)
     console.print(BANNER, style="bold cyan")
 
-    # 1. Load settings & validate API keys
     console.print("[info]Loading configuration...[/info]")
-    settings = _load_settings()
-    console.print("[success]✓ Configuration loaded[/success]")
+    _validate_configuration()
+    console.print("[success]Configuration loaded[/success]")
 
-    # 2. Initialize LLM provider
     console.print("[info]Initializing LLM providers...[/info]")
-    primary_llm, fallback_llm = _init_llm(settings)
-    console.print("[success]✓ LLM providers ready[/success]")
+    primary_llm, small_llm = _init_llm()
+    console.print("[success]LLM providers ready[/success]")
 
-    # 3. Initialize retriever
-    console.print("[info]Connecting to Qdrant & building retriever...[/info]")
-    retriever = _init_retriever(settings, args.collection)
-    console.print("[success]✓ Hybrid retriever ready[/success]")
+    console.print("[info]Connecting to Pinecone retriever...[/info]")
+    retriever = _init_retriever(args.namespace)
+    console.print("[success]Retriever ready[/success]")
 
-    # 4. Build the LangGraph agent
     console.print("[info]Compiling LangGraph agent...[/info]")
-    agent = _init_agent(retriever, primary_llm, fallback_llm)
-    console.print("[success]✓ Agent compiled and ready[/success]")
+    agent = _init_agent(retriever, primary_llm, small_llm)
+    console.print("[success]Agent compiled and ready[/success]")
 
-    # 5. Start interactive loop
-    _interactive_loop(agent)
+    _interactive_loop(agent, args.namespace)
 
 
 if __name__ == "__main__":

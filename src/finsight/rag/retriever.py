@@ -26,6 +26,8 @@ import numpy as np
 from langchain_core.documents import Document
 from rank_bm25 import BM25Okapi
 
+from finsight.ingestion.metadata import doc_content_key
+
 logger = logging.getLogger(__name__)
 
 
@@ -343,21 +345,8 @@ class HybridRetriever:
 
     @staticmethod
     def _doc_key(doc: Document) -> str:
-        """Generate a stable deduplication key for a document.
-
-        Uses content hash + source metadata to identify unique documents.
-
-        Args:
-            doc: Document to generate key for.
-
-        Returns:
-            String key for deduplication.
-        """
-        source = doc.metadata.get("source", "")
-        chunk_id = doc.metadata.get("chunk_id", "")
-        # Use first 200 chars of content + source for a stable key
-        content_prefix = doc.page_content[:200]
-        return f"{source}::{chunk_id}::{hash(content_prefix)}"
+        """Generate a stable, cross-process SHA-256 deduplication key."""
+        return doc_content_key(doc)
 
     # ------------------------------------------------------------------
     # Public API
@@ -394,11 +383,12 @@ class HybridRetriever:
             Each document's metadata includes an ``rrf_score`` field.
 
         Example:
-            >>> retriever = HybridRetriever(vector_store, documents)
+            >>> retriever = HybridRetriever(documents=[], k=60)
             >>> results = retriever.retrieve(
             ...     "What was Apple's revenue in 2024?",
+            ...     namespace="sec_filings",
             ...     top_k=5,
-            ...     filter={"company": "AAPL"},
+            ...     filter={"ticker": "AAPL"},
             ... )
             >>> for doc in results:
             ...     print(doc.metadata["rrf_score"], doc.page_content[:80])
