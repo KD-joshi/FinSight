@@ -1,0 +1,18 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.env
+*.sqlite
+*.sqlite-*
+data/raw
+data/processed
+data/cache
+frontend/node_modules
+frontend/.next
+src/finsight/rag/reinvention plan.md

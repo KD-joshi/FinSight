@@ -1,104 +1,101 @@
 # FinSight — Agentic RAG for Financial Research
 
-> General financial research assistant powered by LangGraph, Pinecone Serverless, and multi-tier LLMs — with built-in SEC EDGAR filing ingestion, custom document upload, and human-in-the-loop web research.
+> General financial research assistant powered by LangGraph, Pinecone Serverless, PostgreSQL, Redis/ARQ, and multi-tier LLMs — with built-in SEC EDGAR filing ingestion, XBRL facts, deterministic math, custom document uploads, and human-in-the-loop web research.
 
-FinSight answers broad financial research questions across equities, macro/market concepts, corporate strategy, valuation, user-uploaded PDFs/spreadsheets, live web research, and SEC filings (`10-K`, `10-Q`). It uses a Corrective RAG (CRAG) workflow in LangGraph to route queries, decompose complex comparisons, rerank candidates, verify draft answers against retrieved context, and pause for human consent before browsing the web.
+## Screenshots
+
+*Human-in-the-loop web search consent, execution trace metadata, and revenue table with inline `[C#]` citations:*
+
+![FinSight web search consent and revenue growth table](./assets/demo-consent-and-revenue.png)
+
+*Structured profitability and infrastructure cost breakdowns with source-linked badges:*
+
+![FinSight profitability and cost structure tables](./assets/demo-profitability-and-costs.jpg)
+
+*Explicit data-gap disclosure, bottom-line assessment, and expandable sources panel:*
+
+![FinSight data gaps, bottom-line assessment, and sources toggle](./assets/demo-assessment-and-sources.jpg)
 
 ## Features
 
-- **Agentic Orchestration (LangGraph):** Routes queries (`simple`, `complex`, `out_of_domain`, `explicit_web_search`), condenses multi-turn follow-ups, plans sub-queries, reranks candidates, and verifies drafts before committing them to chat history.
-- **General Finance + SEC EDGAR:** Supports broad financial research as well as dedicated SEC EDGAR downloading (`sec_downloader`) and filing ingestion (`ingest`).
-- **Human-in-the-Loop Web Search:** When internal context is insufficient, the agent pauses via LangGraph `interrupt`, asks for confirmation, searches via Tavily, parses PDFs with LlamaParse, ingests chunks into Pinecone, and loops back to retrieval.
-- **Multi-Tier LLM Fallback:** Automatic provider waterfall (`Groq → Gemini → Cohere`) across all internal and generation chains, including skipping unconfigured providers.
-- **Session-Scoped Query Cache:** SQLite-backed revision-aware cache invalidated on document ingestion and config/prompt fingerprint changes (with Postgres/Redis migration planned for Phase 2).
-- **Document Retrieval:** Currently uses **Pinecone Serverless dense vector search + local FlashRank cross-encoder reranking**. *(In-memory BM25 is present in `retriever.py` but inactive when `documents=[]`; Pinecone-native hybrid retrieval is scheduled for Phase 3.)*
+- **Parallel Agentic Orchestration (LangGraph):** Condenses follow-ups, routes queries (`simple`, `complex`, `market_data`, `explicit_web_search`, `out_of_domain`), fans out complex comparisons in parallel with `Send()`, and runs two-stage verification (deterministic `[C#]` citation/numeric checks + context-aware LLM grading) before committing answers to chat history.
+- **General Finance + SEC EDGAR:** Handles broad finance, macro, valuation, and live quote queries (`yfinance` snapshot tool) alongside dedicated SEC EDGAR downloading (`sec_downloader`), table-aware HTML/iXBRL parsing, XBRL Company Facts normalization (`sec_xbrl`), and a sandboxed AST calculator (`calculator`).
+- **Real Hybrid Retrieval (Keeping 384-d Pinecone):** Combines Pinecone Serverless dense vectors (cached clients + deterministic SHA-256 IDs) with PostgreSQL `tsvector` + `GIN` lexical search via Reciprocal Rank Fusion (RRF), searching the shared read-only `sec_filings` corpus plus tenant-scoped uploads.
+- **Security & Multi-Tenancy:** SSRF-safe HTTPS fetcher (blocking private/loopback/CGNAT/metadata IPs and re-validating redirects), HTML/iXBRL tag stripping, streaming upload byte caps with magic-byte validation (`PDF`/`XLSX`/`CSV`), `<untrusted_context>` prompt-injection delimiters, optional JWT/`X-API-Key` auth, server-derived `tenant:{id}:{thread}` namespaces for **both** Pinecone and LangGraph checkpoints, Redis rate limiting, and secret-redacting JSON logs.
+- **Durable Async Stack:** PostgreSQL 16 (`sessions`, `session_messages`, `ingestion_jobs`, `documents`, `document_chunks`, `financial_facts`, `AsyncPostgresSaver`), Redis 7 (revision-aware cache with intent-based TTLs: 15m live / 24h web / 30d filings), and ARQ background ingestion workers (`202 Accepted` + job polling).
+- **Streaming Next.js UI:** SSE live agent stage pills, progressive token streaming, Stop/disconnect cancellation, clickable `[C1]` citation badges wired to expandable `SourceCard`s, editable HITL web-search query prompt, session rename/delete, and a Document Library drawer.
+- **Multi-Tier LLM Fallback with Circuit Breakers:** `Groq` (`openai/gpt-oss-120b` / `openai/gpt-oss-20b` for internal chains) → `Google Gemini` (`gemini-4-helium`) → `Cohere` (`command-a-plus-05-2026`), with content-block reasoning stripping, per-call timeouts, and consecutive-failure circuit breakers.
 
 ## Architecture
 
 ```text
-User Query → Condense → Router → [Planner] → Retriever (Pinecone Dense) → FlashRank Reranker
-    → Generator (draft_generation) → Verifier (context + completeness)
-        ├─ pass → Finalize (commit to chat_history + cache) → Cited Answer
-        └─ fail → Rewriter loop → [HITL Consent → Tavily / LlamaParse → Pinecone]
+User Query → Condense → Router
+  ├─ out_of_domain       → Conversational Reply
+  ├─ cached              → Redis Answer + Citations
+  ├─ market_data         → yfinance Snapshot [C1] ──────────────────┐
+  ├─ explicit_web_search → Safe Tavily/LlamaParse Ingest → Retrieve │
+  ├─ simple              → Hybrid Retrieve (Pinecone + PG FTS/RRF)  │
+  │                          → Thread-Safe FlashRank                │
+  └─ complex             → Planner → Send() Parallel Sub-Queries    │
+                             → Merge + Token Budget ────────────────┤
+                                                                    ▼
+                          Generate (draft) → Verify (Numeric/[C#] + LLM)
+                            ├─ pass → Finalize (PG History + Redis Cache) → SSE Done
+                            └─ fail → Rewriter Loop → [HITL Editable Query → Web Ingest]
 ```
 
-## Tech Stack
-
-| Layer | Tool |
-|-------|------|
-| **LLM Inference** | Groq, Google Gemini, Cohere (3-tier fallback) |
-| **Embeddings** | HuggingFace (`all-MiniLM-L6-v2`, 384-d, 256-token window) |
-| **Vector DB** | Pinecone Serverless |
-| **Reranking** | FlashRank (local cross-encoder) |
-| **Orchestration** | LangGraph + LangChain |
-| **Document Parsing** | LlamaParse (uploads & web PDFs), optional `docling` extra |
-| **Web Search** | Tavily API |
-| **Observability** | LangSmith |
-| **API Backend** | FastAPI |
-| **Frontend UI** | Next.js (React, TypeScript) |
-
-## Setup
+## Quick Start (Local Dev)
 
 ```bash
-# Create virtual environment (Python 3.12 recommended)
-python3.12 -m venv .venv
-source .venv/bin/activate  # Linux/Mac
+# 1. Start PostgreSQL (127.0.0.1:5433) & Redis (127.0.0.1:6379)
+docker compose up -d --wait
 
-# Install package in editable mode (plus eval and dev extras)
-pip install -e ".[eval,dev]"
+# 2. Install Python 3.12 environment via uv (CPU-only PyTorch on Linux)
+uv sync --python 3.12 --extra eval --extra dev
 
-# Optional heavy local parser
-# pip install -e ".[parsing]"
-
-# Configure environment variables
+# 3. Configure environment variables
 cp .env.example .env
+cp frontend/.env.example frontend/.env.local
 # Fill in your API keys in .env
+
+# 4. Initialize Pinecone (dimension sourced from settings = 384)
+.venv/bin/python scripts/init_pinecone.py
+
+# 5. Ingest SEC filings into the shared sec_filings corpus (idempotent)
+.venv/bin/finsight-ingest --tickers AAPL TSLA GOOGL --namespace sec_filings --version v1
+
+# 6. Start backend API, ARQ worker, and frontend (separate terminals)
+.venv/bin/uvicorn finsight.api.main:app --reload --port 8000
+.venv/bin/arq finsight.worker.WorkerSettings
+npm --prefix frontend run dev
 ```
 
-## Required API Keys
-
-1. **Groq**: https://console.groq.com
-2. **Google AI Studio**: https://aistudio.google.com
-3. **Cohere**: https://dashboard.cohere.com
-4. **Pinecone**: https://app.pinecone.io
-5. **Tavily**: https://tavily.com
-6. **LlamaParse**: https://cloud.llamaindex.ai
-
-## Quick Start
+Or run the **entire stack in Docker** with one command:
 
 ```bash
-# Create Pinecone index (dimension sourced from settings.embedding_dimension = 384)
-python scripts/init_pinecone.py
-
-# Download and ingest SEC filings into the shared corpus namespace (default: sec_filings)
-python -m finsight.ingestion.sec_downloader --tickers AAPL TSLA GOOGL
-python -m finsight.ingestion.ingest --tickers AAPL TSLA GOOGL --namespace sec_filings
-
-# Run the FastAPI backend
-uvicorn finsight.api.main:app --reload --port 8000
-
-# Run the interactive CLI (Pinecone + LangGraph)
-python -m finsight.main --namespace sec_filings
-
-# Run unit tests
-pytest
-
-# Evaluation scripts
-python -m finsight.evaluation.generate_dataset --namespace sec_filings
-python -m finsight.evaluation.langsmith_eval
+docker compose --profile full up --build -d
 ```
 
-## Evaluation Status
+## Verification & Evaluation
 
-The committed baseline file [evaluation_results.csv](data/eval/evaluation_results.csv) currently contains **3 rows** (and [synthetic_eval_dataset.csv](data/eval/synthetic_eval_dataset.csv) contains **5 Tesla-only rows**), with incomplete RAGAS metrics:
+```bash
+# Backend lint & tests
+.venv/bin/ruff check src scripts config tests
+.venv/bin/pytest -q
 
-| Metric | Measured Baseline (`evaluation_results.csv`) | Non-Null Rows | Notes |
-|--------|----------------------------------------------|---------------|-------|
-| **Answer Relevancy** | `0.8932` (mean) | `2 / 3` | `[0.9606, NaN, 0.8258]` |
-| **Faithfulness** | `NaN` | `0 / 3` | Not yet populated |
-| **Context Precision** | `NaN` | `0 / 3` | Not yet populated |
+# Golden dataset summary / scoring with NaN & threshold gating
+.venv/bin/python -m finsight.evaluation.golden_eval
+.venv/bin/python -m finsight.evaluation.golden_eval --predictions path/to/preds.jsonl
 
-Previous README figures for Faithfulness (`98.2%`) and Context Precision (`95.5%`) were removed because they were not backed by the committed evaluation output. A versioned golden evaluation suite with `<5%` `NaN` gating, numeric exactness checks, and citation validity scoring is scheduled in Phase 6 of the reinvention plan.
+# Frontend checks
+npm --prefix frontend run lint
+npm --prefix frontend run build
+```
+
+### Evaluation Status
+
+- **Committed baseline ([evaluation_results.csv](data/eval/evaluation_results.csv)):** 3 rows total — Answer Relevancy `0.8932` across `2/3` non-null rows; Faithfulness `0/3` (`NaN`); Context Precision `0/3` (`NaN`). Legacy README figures (`98.2%` / `95.5%`) were removed until a full live run passes cleanly.
+- **Starter golden dataset ([golden_dataset.jsonl](data/eval/golden_dataset.jsonl)):** 24 versioned cases covering single-hop filings, multi-year trends, cross-company comparisons, table extraction, accounting cache terms, restatements, general finance, live market data, web search, user uploads, ambiguous follow-ups, abstention, out-of-domain, and prompt-injection probes — scored deterministically by `finsight.evaluation.golden_eval` with `<5%` `NaN` gating.
 
 ## License
 

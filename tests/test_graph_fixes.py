@@ -55,13 +55,10 @@ def test_generate_and_verify_do_not_pollute_chat_history_on_reject(monkeypatch):
 
     def fake_grader(inputs):
         captured_grader_inputs.append(inputs)
-        return {"score": "no", "supported": False, "answers_question": True, "reasoning": "Bad number"}
-
-    gen_node = g._make_generate(RunnableLambda(lambda _: "Apple revenue was $999B."))
-    verify_node = g._make_verify_answer(RunnableLambda(fake_grader))
+        return {"score": "no", "supported": False, "answers_question": True, "reasoning": "Bad claim"}
 
     docs = [Document(page_content="Apple net sales were $391B in FY2024.", metadata={"source": "10-K"})]
-    state = {
+    base_state = {
         "question": "What was Apple's FY2024 revenue?",
         "documents": docs,
         "chat_history": [HumanMessage(content="What was Apple's FY2024 revenue?")],
@@ -69,16 +66,26 @@ def test_generate_and_verify_do_not_pollute_chat_history_on_reject(monkeypatch):
         "max_retries": 2,
     }
 
-    gen_out = gen_node(state)
+    # Stage 1: fabricated number ($999B) is rejected deterministically before calling LLM grader.
+    gen_bad_num = g._make_generate(RunnableLambda(lambda _: "Apple revenue was $999B."))
+    verify_node = g._make_verify_answer(RunnableLambda(fake_grader))
+    gen_out = gen_bad_num(base_state)
     assert "draft_generation" in gen_out
     assert "chat_history" not in gen_out
     assert "generation" not in gen_out
 
-    state.update(gen_out)
-    ver_out = verify_node(state)
+    ver_out = verify_node({**base_state, **gen_out})
     assert ver_out["verification_passed"] is False
+    assert "$999B" in ver_out["verification_reason"]
+    assert captured_grader_inputs == []
+    assert g._route_after_verification({**base_state, **gen_out, **ver_out}) == "rewrite_query"
+
+    # Stage 2: when numeric check passes, LLM grader receives retrieved context and can still reject.
+    gen_ok_num = g._make_generate(RunnableLambda(lambda _: "Apple sold a rocket with $391B revenue [C1]."))
+    gen_out2 = gen_ok_num(base_state)
+    ver_out2 = verify_node({**base_state, **gen_out2})
+    assert ver_out2["verification_passed"] is False
     assert "391B" in captured_grader_inputs[0]["context"]
-    assert g._route_after_verification({**state, **ver_out}) == "rewrite_query"
 
 
 def test_finalize_answer_commits_history_and_caches(monkeypatch):

@@ -49,6 +49,7 @@ def run_ingestion(
     tickers: list[str] | None = None,
     filing_types: list[str] | None = None,
     namespace: str | None = None,
+    version: str = "v1",
 ) -> int:
     """Run the document processing and vector ingestion pipeline."""
     target_index = settings.pinecone_index_name
@@ -79,7 +80,7 @@ def run_ingestion(
         f"[info]Uploading {len(documents)} chunks to Pinecone namespace '{target_namespace}'...[/info]"
     )
     try:
-        total_ingested = ingest_documents(documents, namespace=target_namespace)
+        total_ingested = ingest_documents(documents, namespace=target_namespace, version=version)
         console.print(
             f"[success]Ingestion complete! {total_ingested} chunks uploaded to "
             f"'{target_index}' ({target_namespace}).[/success]"
@@ -114,6 +115,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--version",
+        default="v1",
+        help="Deterministic ingestion version tag (default: v1).",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -129,6 +135,7 @@ def main() -> None:
         tickers=args.tickers,
         filing_types=args.filings,
         namespace=args.namespace,
+        version=args.version,
     )
 
 

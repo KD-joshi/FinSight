@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from langchain_core.documents import Document
+from scripts import reingest_session
 
 from finsight.evaluation import generate_dataset, langsmith_eval
 from finsight.ingestion import ingest
-from scripts import reingest_session
 
 
 def test_reingest_extract_urls_preserves_paths_and_queries():
@@ -29,12 +29,14 @@ def test_ingest_passes_explicit_namespace(monkeypatch):
     monkeypatch.setattr(
         ingest,
         "ingest_documents",
-        lambda docs, namespace: captured.update({"count": len(docs), "namespace": namespace}) or len(docs),
+        lambda docs, namespace, version="v1": captured.update(
+            {"count": len(docs), "namespace": namespace, "version": version}
+        ) or len(docs),
     )
 
     count = ingest.run_ingestion(tickers=["AAPL"], namespace="sec_filings")
     assert count == 1
-    assert captured == {"count": 1, "namespace": "sec_filings"}
+    assert captured == {"count": 1, "namespace": "sec_filings", "version": "v1"}
 
 
 def test_generate_dataset_uses_list_and_fetch_instead_of_zero_vector(monkeypatch):

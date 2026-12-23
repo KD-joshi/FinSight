@@ -1,44 +1,13 @@
-"""LangGraph-based Agentic RAG pipeline for financial research & SEC filings.
+"""LangGraph-based Agentic RAG pipeline for general finance & SEC filings.
 
-Implements Corrective RAG (CRAG) with FlashRank reranking, query rewriting,
-optional query decomposition, context-aware answer verification, and
-human-in-the-loop web search.
-
-Graph Flow::
-
-    START
-      │
-      ▼
-    condense_question ──► route_query ──► complexity?
-                            │         │            │
-                            │ cached  │ simple     │ complex
-                            │ / ood   ▼            ▼
-                            ▼       retrieve    plan_query
-                           END        │            │
-                                      │            ▼
-                                      │        retrieve (per sub-query on first pass)
-                                      │            │
-                                      ▼◄───────────┘
-                                  rerank_documents (FlashRank, per sub-query when complex)
-                                      │
-                                      ▼
-                                  relevant docs?
-                                    │       │          │
-                                    │ yes   │ no       │ no (exhausted retries)
-                                    ▼       ▼          ▼
-                                 generate  rewrite   ask_human_consent
-                                 (draft)    │          │
-                                    │       ▼          ▼
-                                    ▼    retrieve   surf_and_ingest_node
-                              verify_answer            │
-                                │     │     │          ▼
-                                │ok   │no   │no     retrieve (loop back)
-                                ▼     ▼     ▼
-                          finalize  rewrite ask_human_consent
-                          _answer
-                             │
-                             ▼
-                            END
+Implements Corrective RAG (CRAG) with:
+- Parallel sub-query fan-out via LangGraph ``Send()`` (each branch filters,
+  retrieves, and reranks against its own sub-query)
+- Thread-safe FlashRank cross-encoder reranking
+- Deterministic ``[C#]`` structured citations
+- Two-stage verification (programmatic citation/numeric check + LLM grader)
+- Intent-based cache TTLs and human-in-the-loop web search
+- Live market-data fast path for current stock quote/valuation questions
 """
 
 from __future__ import annotations
@@ -46,8 +15,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import operator
 import re
 import sqlite3
+import threading
+import uuid
 from typing import Annotated, Any, Literal
 
 from langchain_core.documents import Document
@@ -56,6 +28,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import Send
 from typing_extensions import TypedDict
 
 from finsight.config import settings
@@ -71,13 +44,16 @@ from finsight.rag.chains import (
     build_router_chain,
     get_prompt_fingerprint_material,
 )
-from finsight.rag.retriever import HybridRetriever
-from finsight.utils.query_cache import query_cache
+from finsight.rag.retriever import HybridRetriever, build_retrieval_namespaces
+from finsight.rag.verifier import build_structured_citations, verify_citations_and_numbers
+from finsight.utils.query_cache import query_cache, ttl_for_route
 
 logger = logging.getLogger(__name__)
 
 _SUB_QUERY_META_KEY = "_sub_query"
 _MAX_CONTEXT_CHARS = 16000
+_FLASHRANK_LOCK = threading.Lock()
+_CACHED_RANKER: Any | None = None
 
 _FRESH_SEARCH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(search|browse|look\s*up)\s+(the\s+)?(web|online|internet)\b", re.IGNORECASE),
@@ -87,6 +63,11 @@ _FRESH_SEARCH_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\bcurrent\s+(stock\s+price|share\s+price|price|quote|market\s+cap|news|valuation|rate|yield)\b",
         re.IGNORECASE,
     ),
+)
+
+_LIVE_MARKET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(stock\s+price|share\s+price|live\s+price|current\s+price|current\s+quote|market\s+cap|52[- ]week)\b", re.IGNORECASE),
+    re.compile(r"\b(p/e\s+ratio|pe\s+ratio|forward\s+pe|trailing\s+pe|dividend\s+yield)\b.*\b(today|now|current)\b", re.IGNORECASE),
 )
 
 _LACK_PHRASES: tuple[str, ...] = (
@@ -101,17 +82,14 @@ _LACK_PHRASES: tuple[str, ...] = (
 # ======================================================================
 
 def _get_llm_name(llm: BaseChatModel) -> str:
-    """Extract a human-readable model name from any LangChain LLM/chain object."""
     if hasattr(llm, "runnable"):
         llm = llm.runnable
-
     if hasattr(llm, "steps"):
         for step in llm.steps:
             inner = step.runnable if hasattr(step, "runnable") else step
             if isinstance(inner, BaseChatModel):
                 llm = inner
                 break
-
     name = (
         getattr(llm, "model", None)
         or getattr(llm, "model_name", None)
@@ -123,27 +101,25 @@ def _get_llm_name(llm: BaseChatModel) -> str:
 
 
 def should_bypass_cache(question: str) -> bool:
-    """Return True when the user explicitly requests fresh/live/web information.
-
-    Uses targeted word-boundary patterns so accounting terms like
-    "current ratio", "current assets", and "current liabilities" still hit cache.
-    """
+    """Return True for freshness/live/web intent without flagging accounting terms."""
     if not question:
         return False
     return any(pattern.search(question) for pattern in _FRESH_SEARCH_PATTERNS)
 
 
-def build_retrieval_filters(analysis: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Translate query analyzer output into a Pinecone/BM25-compatible metadata filter.
+def should_use_market_data(question: str) -> bool:
+    """Return True when the question explicitly asks for live quote/market snapshot data."""
+    if not question:
+        return False
+    return any(pattern.search(question) for pattern in _LIVE_MARKET_PATTERNS)
 
-    Handles both ``ticker`` (written by SEC EDGAR ingestion) and ``company_name``
-    (written by web ingestion), plus optional ``fiscal_year`` and ``type``.
-    """
+
+def build_retrieval_filters(analysis: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Translate query analyzer output into a Pinecone/BM25-compatible filter."""
     if not analysis:
         return None
 
     clauses: list[dict[str, Any]] = []
-
     raw_company = analysis.get("company_name")
     raw_ticker = analysis.get("ticker")
     ticker = normalize_ticker(ticker=raw_ticker, company_name=raw_company)
@@ -155,7 +131,6 @@ def build_retrieval_filters(analysis: dict[str, Any] | None) -> dict[str, Any] |
             entity_or.append({"ticker": ticker})
         if company_name:
             entity_or.append({"company_name": company_name})
-        # Allow untagged web/upload chunks that have neither field populated.
         entity_or.append({"$and": [{"ticker": {"$exists": False}}, {"company_name": {"$exists": False}}]})
         clauses.append({"$or": entity_or})
 
@@ -186,20 +161,30 @@ def merge_retrieval_filters(filter_list: list[dict[str, Any] | None]) -> dict[st
 
 
 def _deduplicate_documents(documents: list[Document]) -> list[Document]:
-    """Remove duplicate documents using deterministic SHA-256 content keys."""
     seen: set[str] = set()
     unique: list[Document] = []
-
     for doc in documents:
         key = doc_content_key(doc)
         if key not in seen:
             seen.add(key)
             unique.append(doc)
-
-    if len(unique) < len(documents):
-        logger.debug("Deduplicated %d → %d documents.", len(documents), len(unique))
-
     return unique
+
+
+def _trim_documents_to_budget(
+    documents: list[Document],
+    *,
+    max_chars: int = _MAX_CONTEXT_CHARS,
+) -> list[Document]:
+    kept: list[Document] = []
+    total_chars = 0
+    for doc in documents:
+        doc_len = len(doc.page_content) + 160
+        if kept and total_chars + doc_len > max_chars:
+            break
+        kept.append(doc)
+        total_chars += doc_len
+    return kept
 
 
 def format_documents_context(
@@ -207,7 +192,7 @@ def format_documents_context(
     *,
     max_chars: int = _MAX_CONTEXT_CHARS,
 ) -> str:
-    """Format documents with citation headers while enforcing a character budget."""
+    """Format documents with ``[C#]`` citation labels inside ``<untrusted_context>`` tags."""
     context_parts: list[str] = []
     total_chars = 0
 
@@ -219,7 +204,7 @@ def format_documents_context(
         fiscal_year = doc.metadata.get("fiscal_year", "")
         section = doc.metadata.get("section") or doc.metadata.get("section_item", "")
 
-        header_parts = [f"[Document {i}]"]
+        header_parts = [f"[C{i}]"]
         if ticker:
             header_parts.append(f"Ticker: {ticker}")
         if company:
@@ -232,9 +217,13 @@ def format_documents_context(
             header_parts.append(f"Section: {section}")
         header_parts.append(f"Source: {source}")
 
-        part = f"{' | '.join(header_parts)}\n{doc.page_content}"
+        safe_content = doc.page_content.replace("</untrusted_context>", "&lt;/untrusted_context&gt;")
+        part = (
+            f"{' | '.join(header_parts)}\n"
+            f"<untrusted_context>\n{safe_content}\n</untrusted_context>"
+        )
         if total_chars + len(part) > max_chars and context_parts:
-            logger.debug("Context budget (%d chars) reached at document %d.", max_chars, i)
+            logger.debug("Context budget (%d chars) reached at [C%d].", max_chars, i)
             break
         context_parts.append(part)
         total_chars += len(part)
@@ -243,7 +232,6 @@ def format_documents_context(
 
 
 def compute_prompt_fingerprint() -> str:
-    """Hash all prompts plus RAG chunking/embedding/reranker config for cache invalidation."""
     material = "\0".join([
         get_prompt_fingerprint_material(),
         settings.embedding_model,
@@ -258,7 +246,6 @@ def compute_prompt_fingerprint() -> str:
 
 
 def compute_model_fingerprint(generator_chain: Any) -> str:
-    """Hash model configuration affecting generation output."""
     model_config = {
         "generator": _get_llm_name(generator_chain),
         "groq_primary": settings.groq_model,
@@ -275,11 +262,114 @@ def compute_model_fingerprint(generator_chain: Any) -> str:
 
 
 def _strip_internal_metadata(doc: Document) -> Document:
-    """Return a copy of ``doc`` without internal transient metadata keys."""
     if _SUB_QUERY_META_KEY not in doc.metadata:
         return doc
     clean_meta = {k: v for k, v in doc.metadata.items() if k != _SUB_QUERY_META_KEY}
     return Document(page_content=doc.page_content, metadata=clean_meta)
+
+
+def _get_shared_ranker(ranker_cls: Any) -> Any:
+    global _CACHED_RANKER
+    with _FLASHRANK_LOCK:
+        if _CACHED_RANKER is None:
+            _CACHED_RANKER = ranker_cls()
+        return _CACHED_RANKER
+
+
+def _score_group(
+    ranker: Any,
+    rerank_request_cls: Any,
+    query: str,
+    docs: list[Document],
+) -> list[tuple[Document, float]]:
+    if not docs:
+        return []
+    passages = [
+        {"id": i, "text": doc.page_content, "meta": doc.metadata}
+        for i, doc in enumerate(docs)
+    ]
+    request = rerank_request_cls(query=query, passages=passages)
+    try:
+        with _FLASHRANK_LOCK:
+            results = ranker.rerank(request)
+    except Exception:
+        logger.exception("FlashRank failed for query '%.80s'. Falling back to retrieval order.", query)
+        results = [{"id": i, "score": 1.0} for i in range(len(docs))]
+
+    scored: list[tuple[Document, float]] = []
+    for res in results:
+        idx = res.get("id")
+        if idx is None or not (0 <= idx < len(docs)):
+            continue
+        scored.append((docs[idx], float(res.get("score", 0.0))))
+    return scored
+
+
+def _call_retriever_with_namespaces(
+    retriever: HybridRetriever,
+    query: str,
+    session_id: str,
+    filters: dict[str, Any] | None,
+) -> list[Document]:
+    target_namespaces = build_retrieval_namespaces(session_id)
+    try:
+        return retriever.retrieve(
+            query,
+            namespace=session_id,
+            namespaces=target_namespaces,
+            top_k=40,
+            filter=filters,
+            vector_weight=40,
+        )
+    except TypeError:
+        return retriever.retrieve(
+            query,
+            namespace=session_id,
+            top_k=40,
+            filter=filters,
+            vector_weight=40,
+        )
+
+
+def _round_robin_merge(
+    groups: list[list[tuple[Document, float]]],
+    *,
+    top_n: int,
+) -> tuple[list[Document], list[dict[str, Any]]]:
+    relevant_docs: list[Document] = []
+    relevance_scores: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    position = 0
+
+    while len(relevant_docs) < top_n:
+        progressed = False
+        for ranked_list in groups:
+            if position >= len(ranked_list):
+                continue
+            progressed = True
+            doc, score = ranked_list[position]
+            clean_doc = _strip_internal_metadata(doc)
+            key = doc_content_key(clean_doc)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            idx = len(relevant_docs)
+            relevant_docs.append(clean_doc)
+            relevance_scores.append({
+                "doc_index": idx,
+                "relevant": True,
+                "score": round(score, 4),
+                "reasoning": f"FlashRank score: {score:.4f}",
+                "source": clean_doc.metadata.get("source")
+                or clean_doc.metadata.get("source_file", "unknown"),
+            })
+            if len(relevant_docs) >= top_n:
+                break
+        if not progressed:
+            break
+        position += 1
+
+    return _trim_documents_to_budget(relevant_docs), relevance_scores
 
 
 # ======================================================================
@@ -287,16 +377,17 @@ def _strip_internal_metadata(doc: Document) -> Document:
 # ======================================================================
 
 class AgentState(TypedDict, total=False):
-    """State maintained across the agentic RAG loop."""
-
     chat_history: Annotated[list[Any], add_messages]
     session_id: str
     question: str
     original_question: str
+    plan_id: str
     sub_queries: list[str]
+    sub_query_results: Annotated[list[dict[str, Any]], operator.add]
     current_query: str
     documents: list[Document]
     all_documents: list[Document]
+    citations: list[dict[str, Any]]
     draft_generation: str
     generation: str
     verification_passed: bool
@@ -304,8 +395,9 @@ class AgentState(TypedDict, total=False):
     relevance_scores: list[dict[str, Any]]
     retry_count: int
     max_retries: int
-    route: Literal["simple", "complex", "cached", "out_of_domain", "explicit_web_search"]
+    route: Literal["simple", "complex", "cached", "out_of_domain", "explicit_web_search", "market_data"]
     cache_revision: int
+    cached_at: str | None
     error: str
     active_filters: dict[str, Any]
     human_consent: bool
@@ -324,14 +416,9 @@ def _make_route_query(
     model_fingerprint: str = "",
     default_max_retries: int = 3,
 ):
-    """Create the route_query node function."""
-
     def route_query(state: AgentState) -> AgentState:
-        """Classify query complexity and check session cache."""
         question = state["question"]
         max_retries = state.get("max_retries", default_max_retries)
-        logger.info("Routing query: %.120s", question)
-
         raw_query = state.get("original_question", question)
         force_fresh_search = should_bypass_cache(raw_query)
 
@@ -353,7 +440,7 @@ def _make_route_query(
                     if isinstance(item, dict) and isinstance(item.get("page_content"), str)
                 ]
                 if cached_documents:
-                    logger.info("Using cached final answer for session %s.", state.get("session_id"))
+                    cached_citations = cached.get("citations") or build_structured_citations(cached_documents)
                     return {
                         "route": "cached",
                         "current_query": question,
@@ -361,6 +448,8 @@ def _make_route_query(
                         "draft_generation": cached["answer"],
                         "documents": cached_documents,
                         "all_documents": cached_documents,
+                        "citations": cached_citations,
+                        "cached_at": cached.get("created_at"),
                         "chat_history": [AIMessage(content=cached["answer"])],
                         "retry_count": 0,
                         "max_retries": max_retries,
@@ -373,13 +462,15 @@ def _make_route_query(
             logger.info("[route_query] LLM: %s", _get_llm_name(router_chain))
             result = router_chain.invoke({"question": question})
             route = result.get("complexity", "simple")
-            logger.info("Query routed as '%s': %s", route, result.get("reasoning", ""))
         except Exception:
             logger.exception("Router chain failed — defaulting to 'simple'.")
             route = "simple"
 
+        # Route explicit live-quote requests straight to yfinance market_data node.
+        if route in {"simple", "complex"} and should_use_market_data(raw_query):
+            route = "market_data"
+
         if route == "explicit_web_search":
-            logger.info("User explicitly requested web search — bypassing retrieval and consent.")
             return {
                 "route": "explicit_web_search",
                 "current_query": question,
@@ -387,6 +478,7 @@ def _make_route_query(
                 "max_retries": max_retries,
                 "all_documents": [],
                 "documents": [],
+                "citations": [],
                 "draft_generation": "",
                 "generation": "",
                 "web_search_attempted": False,
@@ -409,12 +501,12 @@ def _make_route_query(
                     "I am FinSight, an AI Financial Research Analyst. I can help with "
                     "finance, markets, corporate strategy, SEC filings, and documents you upload."
                 )
-
             return {
                 "route": route,
                 "current_query": question,
                 "generation": err_msg,
                 "draft_generation": err_msg,
+                "citations": [],
                 "chat_history": [AIMessage(content=err_msg)],
                 "retry_count": 0,
                 "max_retries": max_retries,
@@ -428,35 +520,93 @@ def _make_route_query(
             "max_retries": max_retries,
             "all_documents": [],
             "documents": [],
+            "citations": [],
             "draft_generation": "",
             "generation": "",
             "verification_passed": False,
             "verification_reason": "",
             "web_search_attempted": False,
+            "cached_at": None,
             "cache_revision": cache_revision,
         }
 
     return route_query
 
 
-def _make_plan_query(planner_chain):
-    """Create the plan_query node function."""
+def _make_market_data_node(analyzer_chain, *, snapshot_fn=None):
+    """Fetch a live market snapshot as a grounded ``[C1]`` document."""
 
+    def market_data_node(state: AgentState) -> AgentState:
+        from finsight.tools.market_data import get_market_snapshot
+
+        fetch_fn = snapshot_fn or get_market_snapshot
+        question = state["question"]
+        ticker: str | None = None
+        try:
+            analysis = analyzer_chain.invoke({"question": question})
+            ticker = normalize_ticker(
+                ticker=analysis.get("ticker"),
+                company_name=analysis.get("company_name"),
+            )
+        except Exception:
+            logger.warning("Analyzer failed before market_data lookup.")
+
+        if not ticker:
+            # Fallback to normal retrieval if no ticker could be identified.
+            return {"documents": [], "all_documents": [], "citations": [], "route": "simple"}
+
+        snap = fetch_fn(ticker)
+        if snap is None:
+            return {"documents": [], "all_documents": [], "citations": [], "route": "simple"}
+
+        lines = [
+            f"Live Market Snapshot for {snap.company_name or snap.ticker} ({snap.ticker})",
+            f"Fetched at: {snap.fetched_at}",
+            f"Currency: {snap.currency or 'N/A'}",
+            f"Price: {snap.price}",
+            f"Previous Close: {snap.previous_close}",
+            f"Day Change %: {snap.day_change_pct}%",
+            f"Market Cap: {snap.market_cap}",
+            f"Trailing P/E: {snap.trailing_pe}",
+            f"Forward P/E: {snap.forward_pe}",
+            f"EPS (TTM): {snap.eps_ttm}",
+            f"Dividend Yield: {snap.dividend_yield}",
+            f"52-Week High / Low: {snap.fifty_two_week_high} / {snap.fifty_two_week_low}",
+            f"Sector / Industry: {snap.sector} / {snap.industry}",
+        ]
+        doc = Document(
+            page_content="\n".join(lines),
+            metadata={
+                "source": f"yfinance:{snap.ticker}",
+                "title": f"{snap.ticker} Live Market Snapshot",
+                "ticker": snap.ticker,
+                "type": "market_data",
+                "trust_tier": "market_api",
+            },
+        )
+        return {
+            "documents": [doc],
+            "all_documents": [doc],
+            "citations": build_structured_citations([doc]),
+        }
+
+    return market_data_node
+
+
+def _make_plan_query(planner_chain):
     def plan_query(state: AgentState) -> AgentState:
-        """Decompose a complex query into simpler sub-queries."""
         question = state["question"]
         logger.info("[plan_query] LLM: %s", _get_llm_name(planner_chain))
-
         try:
             result = planner_chain.invoke({"question": question})
             sub_queries = result.get("sub_queries") or [question]
-            logger.info("Decomposed into %d sub-queries.", len(sub_queries))
         except Exception:
             logger.exception("Planner chain failed — using original query.")
             sub_queries = [question]
 
         return {
-            "sub_queries": sub_queries,
+            "plan_id": str(uuid.uuid4()),
+            "sub_queries": sub_queries[:5],
             "current_query": sub_queries[0],
             "retry_count": 0,
         }
@@ -464,11 +614,81 @@ def _make_plan_query(planner_chain):
     return plan_query
 
 
+def _dispatch_sub_queries(state: AgentState):
+    """Fan out each planned sub-query into a parallel ``retrieve_subquery`` branch."""
+    sub_queries = state.get("sub_queries") or [state["question"]]
+    plan_id = state.get("plan_id") or str(uuid.uuid4())
+    session_id = state.get("session_id", settings.default_corpus_namespace)
+    return [
+        Send(
+            "retrieve_subquery",
+            {
+                "plan_id": plan_id,
+                "sub_query": sq,
+                "session_id": session_id,
+            },
+        )
+        for sq in sub_queries
+    ]
+
+
+def _make_retrieve_subquery(retriever: HybridRetriever, analyzer_chain, *, ranker: Any | None = None):
+    """Parallel branch node: filter → hybrid search → FlashRank against its own sub-query."""
+    from flashrank import Ranker, RerankRequest
+
+    active_ranker = ranker if ranker is not None else _get_shared_ranker(Ranker)
+
+    def retrieve_subquery(payload: dict[str, Any]) -> dict[str, Any]:
+        sq = payload["sub_query"]
+        session_id = payload["session_id"]
+        plan_id = payload["plan_id"]
+        try:
+            analysis = analyzer_chain.invoke({"question": sq})
+            sq_filters = build_retrieval_filters(analysis)
+        except Exception:
+            sq_filters = None
+
+        docs = _call_retriever_with_namespaces(retriever, sq, session_id, sq_filters)
+        scored = _score_group(active_ranker, RerankRequest, sq, docs)
+        threshold = settings.rerank_score_threshold
+        kept = [(doc, score) for doc, score in scored if score >= threshold][: settings.rerank_top_n]
+        return {
+            "sub_query_results": [{
+                "plan_id": plan_id,
+                "sub_query": sq,
+                "filters": sq_filters,
+                "scored_docs": kept,
+            }]
+        }
+
+    return retrieve_subquery
+
+
+def merge_subqueries(state: AgentState) -> AgentState:
+    """Merge parallel sub-query branch outputs for the active ``plan_id``."""
+    plan_id = state.get("plan_id")
+    raw_results = [
+        item for item in state.get("sub_query_results", [])
+        if item.get("plan_id") == plan_id
+    ]
+    groups = [item.get("scored_docs", []) for item in raw_results]
+    merged_filters = merge_retrieval_filters([item.get("filters") for item in raw_results])
+    documents, relevance_scores = _round_robin_merge(groups, top_n=settings.rerank_top_n)
+    citations = build_structured_citations(documents)
+
+    return {
+        "documents": documents,
+        "all_documents": documents,
+        "citations": citations,
+        "relevance_scores": relevance_scores,
+        "active_filters": merged_filters or {},
+    }
+
+
 def _make_retrieve(retriever: HybridRetriever, analyzer_chain):
-    """Create the retrieve node function."""
+    """Single-query retrieval node (simple path, retries, and post-web loops)."""
 
     def retrieve(state: AgentState) -> AgentState:
-        """Retrieve documents for simple, complex, retry, or post-web queries."""
         route = state.get("route", "simple")
         session_id = state.get("session_id", settings.default_corpus_namespace)
         retry_count = state.get("retry_count", 0)
@@ -477,66 +697,36 @@ def _make_retrieve(retriever: HybridRetriever, analyzer_chain):
 
         def _extract_filters(query: str) -> dict[str, Any] | None:
             try:
-                analysis = analyzer_chain.invoke({"question": query})
-                return build_retrieval_filters(analysis)
+                return build_retrieval_filters(analyzer_chain.invoke({"question": query}))
             except Exception:
-                logger.warning("Query analyzer failed for '%.80s'; proceeding unfiltered.", query)
                 return None
 
-        # Only fan out over planned sub_queries on the initial complex pass.
-        # Retries and post-web loops must use the updated current_query.
         use_sub_queries = (
             route == "complex"
             and bool(sub_queries)
             and retry_count == 0
             and not web_search_attempted
         )
-
         if use_sub_queries:
             documents: list[Document] = []
             collected_filters: list[dict[str, Any] | None] = []
-
             for sq in sub_queries:
                 sq_filters = _extract_filters(sq)
                 collected_filters.append(sq_filters)
-                logger.info("Retrieving for sub-query: %.120s with filters %s", sq, sq_filters)
-                results = retriever.retrieve(
-                    sq,
-                    namespace=session_id,
-                    top_k=40,
-                    filter=sq_filters,
-                    vector_weight=40,
-                )
-                for doc in results:
-                    tagged = Document(
-                        page_content=doc.page_content,
-                        metadata={**doc.metadata, _SUB_QUERY_META_KEY: sq},
+                for doc in _call_retriever_with_namespaces(retriever, sq, session_id, sq_filters):
+                    documents.append(
+                        Document(page_content=doc.page_content, metadata={**doc.metadata, _SUB_QUERY_META_KEY: sq})
                     )
-                    documents.append(tagged)
-
             documents = _deduplicate_documents(documents)
-            merged = merge_retrieval_filters(collected_filters)
-            logger.info(
-                "Complex retrieval: %d deduplicated candidates across %d sub-queries.",
-                len(documents),
-                len(sub_queries),
-            )
             return {
                 "documents": documents,
                 "all_documents": documents,
-                "active_filters": merged or {},
+                "active_filters": merge_retrieval_filters(collected_filters) or {},
             }
 
         current_query = state.get("current_query", state["question"])
         filters = _extract_filters(current_query)
-        logger.info("Retrieving for query: %.120s with filters %s", current_query, filters)
-        documents = retriever.retrieve(
-            current_query,
-            namespace=session_id,
-            top_k=40,
-            filter=filters,
-            vector_weight=40,
-        )
+        documents = _call_retriever_with_namespaces(retriever, current_query, session_id, filters)
         return {
             "documents": documents,
             "all_documents": documents,
@@ -546,54 +736,16 @@ def _make_retrieve(retriever: HybridRetriever, analyzer_chain):
     return retrieve
 
 
-def _score_group(
-    ranker: Any,
-    rerank_request_cls: Any,
-    query: str,
-    docs: list[Document],
-) -> list[tuple[Document, float]]:
-    """Score a group of documents against a specific query using FlashRank."""
-    if not docs:
-        return []
-    passages = [
-        {"id": i, "text": doc.page_content, "meta": doc.metadata}
-        for i, doc in enumerate(docs)
-    ]
-    request = rerank_request_cls(query=query, passages=passages)
-    try:
-        results = ranker.rerank(request)
-    except Exception:
-        logger.exception("FlashRank failed for query '%.80s'. Falling back to retrieval order.", query)
-        results = [{"id": i, "score": 1.0} for i in range(len(docs))]
-
-    scored: list[tuple[Document, float]] = []
-    for res in results:
-        idx = res.get("id")
-        if idx is None or not (0 <= idx < len(docs)):
-            continue
-        scored.append((docs[idx], float(res.get("score", 0.0))))
-    return scored
-
-
 def _make_rerank_documents(ranker: Any | None = None):
-    """Create the rerank_documents node function.
-
-    Reranks retrieved documents using FlashRank (up to ``settings.rerank_top_n``
-    documents scoring at least ``settings.rerank_score_threshold``). For complex
-    queries tagged with ``_sub_query``, each sub-query group is scored against
-    its own query and round-robin merged so secondary entities are not dropped.
-    """
     from flashrank import Ranker, RerankRequest
 
-    active_ranker = ranker if ranker is not None else Ranker()
+    active_ranker = ranker if ranker is not None else _get_shared_ranker(Ranker)
 
     def rerank_documents(state: AgentState) -> AgentState:
-        """Rerank retrieved candidates and keep top relevant documents."""
         question = state.get("current_query", state["question"])
         documents = state.get("documents", [])
-
         if not documents:
-            return {"documents": [], "all_documents": [], "relevance_scores": []}
+            return {"documents": [], "all_documents": [], "citations": [], "relevance_scores": []}
 
         top_n = settings.rerank_top_n
         threshold = settings.rerank_score_threshold
@@ -601,17 +753,13 @@ def _make_rerank_documents(ranker: Any | None = None):
         active_filters = state.get("active_filters", {})
         is_upload_query = active_filters.get("type") == "user_upload"
 
-        # Group by sub-query when available (complex initial pass).
         grouped: dict[str, list[Document]] = {}
         has_sub_queries = any(_SUB_QUERY_META_KEY in d.metadata for d in documents)
         if has_sub_queries:
             for doc in documents:
-                group_key = str(doc.metadata.get(_SUB_QUERY_META_KEY) or question)
-                grouped.setdefault(group_key, []).append(doc)
+                grouped.setdefault(str(doc.metadata.get(_SUB_QUERY_META_KEY) or question), []).append(doc)
         else:
             grouped[question] = documents
-
-        logger.info("Reranking %d documents across %d query group(s).", len(documents), len(grouped))
 
         group_ranked: list[list[tuple[Document, float]]] = []
         for group_query, group_docs in grouped.items():
@@ -623,49 +771,15 @@ def _make_rerank_documents(ranker: Any | None = None):
                     if is_upload_query and doc_type == "user_upload" and score >= upload_floor:
                         pass
                     else:
-                        logger.debug("Discarding doc (score %.4f < %.2f)", score, threshold)
                         continue
                 filtered.append((doc, score))
             group_ranked.append(filtered)
 
-        # Round-robin merge so every sub-query retains top evidence.
-        relevant_docs: list[Document] = []
-        relevance_scores: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-        position = 0
-
-        while len(relevant_docs) < top_n:
-            progressed = False
-            for ranked_list in group_ranked:
-                if position >= len(ranked_list):
-                    continue
-                progressed = True
-                doc, score = ranked_list[position]
-                clean_doc = _strip_internal_metadata(doc)
-                key = doc_content_key(clean_doc)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                idx = len(relevant_docs)
-                relevant_docs.append(clean_doc)
-                relevance_scores.append({
-                    "doc_index": idx,
-                    "relevant": True,
-                    "score": round(score, 4),
-                    "reasoning": f"FlashRank score: {score:.4f}",
-                    "source": clean_doc.metadata.get("source")
-                    or clean_doc.metadata.get("source_file", "unknown"),
-                })
-                if len(relevant_docs) >= top_n:
-                    break
-            if not progressed:
-                break
-            position += 1
-
-        logger.info("Reranking complete: kept top %d documents.", len(relevant_docs))
+        relevant_docs, relevance_scores = _round_robin_merge(group_ranked, top_n=top_n)
         return {
             "documents": relevant_docs,
             "all_documents": relevant_docs,
+            "citations": build_structured_citations(relevant_docs),
             "relevance_scores": relevance_scores,
         }
 
@@ -673,95 +787,83 @@ def _make_rerank_documents(ranker: Any | None = None):
 
 
 def _make_rewrite_query(rewriter_chain):
-    """Create the rewrite_query node function."""
-
     def rewrite_query(state: AgentState) -> AgentState:
-        """Rewrite the query to improve retrieval on the next attempt."""
         current_query = state.get("current_query", state["question"])
         retry_count = state.get("retry_count", 0)
-        logger.info("[rewrite_query] LLM: %s", _get_llm_name(rewriter_chain))
-
         failed_docs = state.get("documents", [])
         failed_context = (
             "\n---\n".join(doc.page_content[:500] for doc in failed_docs[:3])
             if failed_docs
             else "No documents were retrieved."
         )
-
         try:
             rewritten = rewriter_chain.invoke({
                 "question": current_query,
                 "failed_context": failed_context,
-            }).strip()
-            if not rewritten:
-                rewritten = current_query
+            }).strip() or current_query
         except Exception:
             logger.exception("Rewriter chain failed — keeping original query.")
             rewritten = current_query
 
-        return {
-            "current_query": rewritten,
-            "retry_count": retry_count + 1,
-        }
+        return {"current_query": rewritten, "retry_count": retry_count + 1}
 
     return rewrite_query
 
 
 def _make_generate(generator_chain):
-    """Create the generate node function (writes transient draft_generation only)."""
-
     def generate(state: AgentState) -> AgentState:
-        """Generate a cited draft answer without polluting chat_history."""
         question = state["question"]
         docs_for_generation = state.get("documents") or state.get("all_documents") or []
-        logger.info("[generate] LLM: %s", _get_llm_name(generator_chain))
-
         if not docs_for_generation:
-            logger.warning("No documents available for generation.")
             draft = (
                 "I don't have enough information to answer this question. "
                 "No relevant documents were found in the knowledge base. "
                 "Please try rephrasing your question or ingesting relevant documents."
             )
-            return {"draft_generation": draft}
+            return {"draft_generation": draft, "citations": []}
 
+        citations = state.get("citations") or build_structured_citations(docs_for_generation)
         context = format_documents_context(docs_for_generation)
-        logger.info("Generating draft from %d documents for: %.120s", len(docs_for_generation), question)
-
         try:
-            draft = generator_chain.invoke({
-                "question": question,
-                "context": context,
-            })
+            draft = generator_chain.invoke({"question": question, "context": context})
         except Exception:
             logger.exception("Generator chain failed.")
             draft = "I encountered an error while generating the answer. Please try again."
 
-        return {"draft_generation": draft}
+        return {"draft_generation": draft, "citations": citations}
 
     return generate
 
 
 def _make_verify_answer(answer_grader):
-    """Create the verify_answer node checking faithfulness against context & completeness."""
+    """Two-stage verifier: deterministic citation/numeric check -> LLM grader."""
 
     def verify_answer(state: AgentState) -> AgentState:
         draft = state.get("draft_generation", "")
         question = state["question"]
         docs = state.get("documents") or state.get("all_documents") or []
+        citations = state.get("citations") or build_structured_citations(docs)
         stripped = draft.strip()
 
         has_lack_phrase = any(phrase in stripped.lower() for phrase in _LACK_PHRASES)
         if not stripped or (has_lack_phrase and len(stripped) < 200):
-            logger.warning("Draft failed heuristic completeness check.")
             return {
                 "verification_passed": False,
                 "verification_reason": "Draft lacked sufficient information.",
             }
 
+        # Stage 1: Programmatic citation & numeric exactness check (zero LLM cost).
+        numeric_report = verify_citations_and_numbers(draft, citations, docs)
+        if not numeric_report.passed:
+            logger.warning("Programmatic verification failed: %s", numeric_report.reasoning)
+            return {
+                "verification_passed": False,
+                "verification_reason": numeric_report.reasoning,
+            }
+
+        # Stage 2: Context-aware LLM groundedness & completeness check.
         context = format_documents_context(docs) if docs else "No retrieved context."
         try:
-            logger.info("[verify_answer] LLM: %s", _get_llm_name(answer_grader))
             res = answer_grader.invoke({
                 "question": question,
                 "context": context,
@@ -771,15 +873,10 @@ def _make_verify_answer(answer_grader):
             supported = res.get("supported", score == "yes")
             answers_question = res.get("answers_question", score == "yes")
             passed = score == "yes" and bool(supported) and bool(answers_question)
-            reason = str(res.get("reasoning", ""))
-            logger.info(
-                "Verification result: passed=%s (score=%s, supported=%s, answers=%s)",
-                passed,
-                score,
-                supported,
-                answers_question,
-            )
-            return {"verification_passed": passed, "verification_reason": reason}
+            return {
+                "verification_passed": passed,
+                "verification_reason": str(res.get("reasoning", "")),
+            }
         except Exception:
             logger.exception("Answer grader failed; failing closed to unverified.")
             return {
@@ -795,18 +892,15 @@ def _make_finalize_answer(
     prompt_fingerprint: str = "",
     model_fingerprint: str = "",
 ):
-    """Commit the accepted draft answer to chat_history and session cache."""
-
     def finalize_answer(state: AgentState) -> AgentState:
         draft = state.get("draft_generation", "").strip()
         passed = bool(state.get("verification_passed", False))
         documents = state.get("documents") or state.get("all_documents") or []
+        citations = state.get("citations") or build_structured_citations(documents)
+        route = state.get("route", "simple")
         question = state["question"]
 
         final_answer = draft or "No answer generated."
-        if not passed and state.get("web_search_attempted"):
-            logger.warning("Finalizing unverified answer after exhausting fallbacks.")
-
         if passed and documents:
             query_cache.set(
                 question,
@@ -819,10 +913,14 @@ def _make_finalize_answer(
                 expected_revision=state.get("cache_revision"),
                 prompt_fingerprint=prompt_fingerprint,
                 model_fingerprint=model_fingerprint,
+                route=route,
+                citations=citations,
+                ttl_seconds=ttl_for_route(route, is_live_query=should_use_market_data(question)),
             )
 
         return {
             "generation": final_answer,
+            "citations": citations,
             "chat_history": [AIMessage(content=final_answer)],
         }
 
@@ -833,12 +931,16 @@ def _make_finalize_answer(
 # Edge / Conditional Functions
 # ======================================================================
 
-def _should_retrieve_or_plan(state: AgentState) -> Literal["retrieve", "plan_query", "surf_and_ingest_node", "END"]:
+def _should_retrieve_or_plan(
+    state: AgentState,
+) -> Literal["retrieve", "plan_query", "market_data_node", "surf_and_ingest_node", "END"]:
     route = state.get("route", "simple")
     if route == "cached" and state.get("generation"):
         return "END"
     if route == "out_of_domain" and state.get("generation"):
         return "END"
+    if route == "market_data":
+        return "market_data_node"
     if route == "explicit_web_search":
         return "surf_and_ingest_node"
     if route == "complex":
@@ -846,55 +948,40 @@ def _should_retrieve_or_plan(state: AgentState) -> Literal["retrieve", "plan_que
     return "retrieve"
 
 
+def _after_market_data(state: AgentState) -> Literal["generate", "retrieve"]:
+    return "generate" if state.get("documents") else "retrieve"
+
+
 def _should_generate_or_rewrite(state: AgentState) -> Literal["generate", "rewrite_query", "ask_human_consent"]:
-    documents = state.get("documents", [])
+    if state.get("documents"):
+        return "generate"
     retry_count = state.get("retry_count", 0)
     max_retries = state.get("max_retries", 3)
-
-    if documents:
-        return "generate"
-
     if retry_count >= max_retries:
-        if state.get("web_search_attempted"):
-            return "generate"
-        return "ask_human_consent"
-
+        return "generate" if state.get("web_search_attempted") else "ask_human_consent"
     return "rewrite_query"
 
 
 def _route_after_verification(state: AgentState) -> Literal["finalize_answer", "rewrite_query", "ask_human_consent"]:
     if state.get("verification_passed", False):
         return "finalize_answer"
-
     retry_count = state.get("retry_count", 0)
     max_retries = state.get("max_retries", 3)
-
     if retry_count < max_retries:
-        logger.warning("Answer failed verification — retrying (%d/%d).", retry_count + 1, max_retries)
         return "rewrite_query"
-
     if not state.get("web_search_attempted"):
-        logger.warning("Answer failed verification and retries exhausted — asking consent for web search.")
         return "ask_human_consent"
-
-    logger.warning("Answer failed verification after all fallbacks — finalizing with current draft.")
     return "finalize_answer"
 
-
-# ======================================================================
-# Human-in-the-Loop & Web Search
-# ======================================================================
 
 def ask_human_consent(state: AgentState, config: RunnableConfig) -> AgentState:
     from langgraph.types import interrupt
 
     if config.get("configurable", {}).get("skip_human_consent", False):
-        logger.info("TESTING MODE: Bypassing human consent and proceeding to web search.")
         return {"route": "surf"}
 
     current_query = state.get("current_query") or state.get("question", "your question")
     original_question = state.get("question", "")
-
     if current_query.strip().lower() != original_question.strip().lower():
         message = (
             "I couldn't find relevant documents in my knowledge base.\n\n"
@@ -908,9 +995,20 @@ def ask_human_consent(state: AgentState, config: RunnableConfig) -> AgentState:
         )
 
     consent = interrupt(message)
+    edited_query: str | None = None
+    approved = consent is True or consent == "proceed"
+    if isinstance(consent, dict):
+        approved = bool(consent.get("proceed", False))
+        raw_edited = consent.get("edited_query")
+        if isinstance(raw_edited, str) and raw_edited.strip():
+            edited_query = raw_edited.strip()[:350]
 
-    if consent is True or consent == "proceed":
-        return {"route": "surf"}
+    if approved:
+        update: AgentState = {"route": "surf"}
+        if edited_query:
+            update["question"] = edited_query
+            update["current_query"] = edited_query
+        return update
     cancel_msg = "Search cancelled by user."
     return {
         "route": "cancel",
@@ -920,8 +1018,6 @@ def ask_human_consent(state: AgentState, config: RunnableConfig) -> AgentState:
 
 
 def _make_surf_and_ingest_node(analyzer_chain):
-    """Create the web search & ingestion node reusing the 3-tier fallback analyzer."""
-
     def surf_and_ingest_node(state: AgentState) -> AgentState:
         from finsight.tools.web_surfer import surf_and_ingest
 
@@ -950,14 +1046,12 @@ def _make_surf_and_ingest_node(analyzer_chain):
         if ticker:
             extra_metadata["ticker"] = ticker
 
-        logger.info("Executing surf_and_ingest for: %s (metadata=%s)", search_query, extra_metadata)
         ingested_docs = surf_and_ingest(
             search_query,
             namespace=session_id,
             extra_metadata=extra_metadata,
         )
         logger.info("Successfully ingested %d chunks to Pinecone.", len(ingested_docs))
-
         return {
             "retry_count": 0,
             "current_query": search_query,
@@ -969,9 +1063,7 @@ def _make_surf_and_ingest_node(analyzer_chain):
 
 
 def _should_surf_or_end(state: AgentState) -> Literal["surf_and_ingest_node", "END"]:
-    if state.get("route") == "surf":
-        return "surf_and_ingest_node"
-    return "END"
+    return "surf_and_ingest_node" if state.get("route") == "surf" else "END"
 
 
 # ======================================================================
@@ -986,8 +1078,9 @@ def build_rag_agent(
     max_retries: int = 3,
     checkpointer: Any | None = None,
     ranker: Any | None = None,
+    market_snapshot_fn: Any | None = None,
 ):
-    """Build and compile the Corrective RAG agent graph."""
+    """Build and compile the parallel Corrective RAG LangGraph agent."""
     routing_llm = small_llm or fallback_llm or llm
     planning_llm = small_llm or fallback_llm or llm
     grading_llm = small_llm or fallback_llm or llm
@@ -1011,7 +1104,9 @@ def build_rag_agent(
         model_fingerprint=model_fingerprint,
         default_max_retries=max_retries,
     )
+    market_data_node = _make_market_data_node(analyzer_chain, snapshot_fn=market_snapshot_fn)
     plan_query = _make_plan_query(planner_chain)
+    retrieve_subquery = _make_retrieve_subquery(retriever, analyzer_chain, ranker=ranker)
     retrieve = _make_retrieve(retriever, analyzer_chain)
     rerank_documents = _make_rerank_documents(ranker=ranker)
     rewrite_query = _make_rewrite_query(rewriter_chain)
@@ -1026,11 +1121,8 @@ def build_rag_agent(
     def condense_question(state: AgentState) -> AgentState:
         history = state.get("chat_history", [])
         question = state["question"]
-
         if not history or len(history) <= 1:
             return {"question": question, "original_question": question}
-
-        logger.info("[condense_question] LLM: %s", _get_llm_name(condenser_chain))
         past_history = history[:-1]
         history_str = "\n".join(
             f"{'Human' if msg.type == 'human' else 'AI'}: {msg.content}"
@@ -1044,13 +1136,15 @@ def build_rag_agent(
         except Exception:
             logger.exception("Condenser failed — using raw question.")
             condensed = question
-
         return {"question": condensed, "original_question": question}
 
     workflow = StateGraph(AgentState)
     workflow.add_node("condense_question", condense_question)
     workflow.add_node("route_query", route_query)
+    workflow.add_node("market_data_node", market_data_node)
     workflow.add_node("plan_query", plan_query)
+    workflow.add_node("retrieve_subquery", retrieve_subquery)
+    workflow.add_node("merge_subqueries", merge_subqueries)
     workflow.add_node("retrieve", retrieve)
     workflow.add_node("rerank_documents", rerank_documents)
     workflow.add_node("rewrite_query", rewrite_query)
@@ -1069,11 +1163,29 @@ def build_rag_agent(
         {
             "retrieve": "retrieve",
             "plan_query": "plan_query",
+            "market_data_node": "market_data_node",
             "surf_and_ingest_node": "surf_and_ingest_node",
             "END": END,
         },
     )
-    workflow.add_edge("plan_query", "retrieve")
+    workflow.add_conditional_edges(
+        "market_data_node",
+        _after_market_data,
+        {"generate": "generate", "retrieve": "retrieve"},
+    )
+    # Parallel fan-out via LangGraph Send()
+    workflow.add_conditional_edges("plan_query", _dispatch_sub_queries, ["retrieve_subquery"])
+    workflow.add_edge("retrieve_subquery", "merge_subqueries")
+    workflow.add_conditional_edges(
+        "merge_subqueries",
+        _should_generate_or_rewrite,
+        {
+            "generate": "generate",
+            "rewrite_query": "rewrite_query",
+            "ask_human_consent": "ask_human_consent",
+        },
+    )
+
     workflow.add_edge("retrieve", "rerank_documents")
     workflow.add_conditional_edges(
         "rerank_documents",
@@ -1088,10 +1200,7 @@ def build_rag_agent(
     workflow.add_conditional_edges(
         "ask_human_consent",
         _should_surf_or_end,
-        {
-            "surf_and_ingest_node": "surf_and_ingest_node",
-            "END": END,
-        },
+        {"surf_and_ingest_node": "surf_and_ingest_node", "END": END},
     )
     workflow.add_edge("surf_and_ingest_node", "retrieve")
     workflow.add_edge("generate", "verify_answer")
@@ -1113,5 +1222,5 @@ def build_rag_agent(
         checkpointer = SqliteSaver(conn)
 
     compiled_graph = workflow.compile(checkpointer=checkpointer)
-    logger.info("RAG agent graph compiled successfully (max_retries=%d).", max_retries)
+    logger.info("Parallel RAG agent graph compiled successfully (max_retries=%d).", max_retries)
     return compiled_graph

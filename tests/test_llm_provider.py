@@ -22,8 +22,7 @@ def test_get_fallback_llm_forwards_temperature(monkeypatch):
     monkeypatch.setattr(llm_provider.settings, "google_api_key", "goog-key")
     monkeypatch.setattr(llm_provider.settings, "gemini_thinking_level", None)
     monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
+        "langchain_google_genai.ChatGoogleGenerativeAI",
         lambda **kw: _FakeModel("gemini", **kw),
     )
 
@@ -51,8 +50,7 @@ def test_get_llm_with_fallback_skips_missing_groq(monkeypatch):
     monkeypatch.setattr(llm_provider.settings, "google_api_key", "goog-key")
     monkeypatch.setattr(llm_provider.settings, "cohere_api_key", "coh-key")
     monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
+        "langchain_google_genai.ChatGoogleGenerativeAI",
         lambda **kw: _FakeModel("gemini", **kw),
     )
     monkeypatch.setattr(
@@ -74,3 +72,32 @@ def test_get_llm_with_fallback_raises_when_no_keys(monkeypatch):
 
     with pytest.raises(RuntimeError, match="No LLM providers"):
         llm_provider.get_llm_with_fallback()
+
+
+def test_extract_text_content_strips_reasoning_blocks():
+    cohere_blocks = [
+        {"type": "reasoning", "id": "r1", "summary": [{"text": "internal thought"}]},
+        {"type": "text", "text": "OK"},
+    ]
+    gemini_blocks = [
+        {"type": "thinking", "thinking": "hidden"},
+        {"type": "text", "text": "Revenue was $391B.", "extras": {"signature": "sig"}},
+    ]
+    assert llm_provider.extract_text_content(cohere_blocks) == "OK"
+    assert llm_provider.extract_text_content(gemini_blocks) == "Revenue was $391B."
+    assert llm_provider.extract_text_content("plain text") == "plain text"
+
+
+def test_use_small_model_selects_groq_fallback_model(monkeypatch):
+    monkeypatch.setattr(llm_provider.settings, "groq_api_key", "g-key")
+    monkeypatch.setattr(llm_provider.settings, "google_api_key", "")
+    monkeypatch.setattr(llm_provider.settings, "cohere_api_key", "")
+    monkeypatch.setattr(llm_provider.settings, "groq_fallback_model", "openai/gpt-oss-20b")
+    monkeypatch.setattr(
+        "langchain_groq.ChatGroq",
+        lambda **kw: _FakeModel("groq", **kw),
+    )
+
+    model = llm_provider.get_llm_with_fallback(use_small_model=True, max_tokens=1024)
+    assert model.kwargs["model"] == "openai/gpt-oss-20b"
+    assert model.kwargs["max_tokens"] == 1024

@@ -62,6 +62,66 @@ class Settings(BaseSettings):
         description="Default Pinecone namespace for shared SEC filing ingestion.",
     )
 
+    # ── Persistence, Queue & Caching (Phase 2) ───────────────────────
+    database_url: str = Field(
+        default="postgresql://finsight:finsight@127.0.0.1:5433/finsight",
+        description="PostgreSQL DSN for sessions, ingestion jobs, and LangGraph checkpoints.",
+    )
+    redis_url: str = Field(
+        default="redis://127.0.0.1:6379/0",
+        description="Redis DSN for query cache, rate limiting, and ARQ job queue.",
+    )
+    cache_backend: str = Field(
+        default="redis",
+        description="Query cache backend: 'redis' (default) or 'sqlite'.",
+    )
+    upload_staging_dir: str = Field(
+        default="",
+        description="Shared directory for staging uploads before ARQ worker ingestion.",
+    )
+
+    # ── Security, Auth & API Hygiene (Phase 2) ───────────────────────
+    auth_enabled: bool = Field(
+        default=False,
+        description="When true, require JWT Bearer or X-API-Key auth on API routes.",
+    )
+    auth_api_keys: str = Field(
+        default="",
+        description="Comma-separated API keys (optional 'tenant:key' format).",
+    )
+    jwt_secret: str = Field(
+        default="",
+        description="HS256 secret used to verify Bearer JWT tokens when auth is enabled.",
+    )
+    jwt_algorithm: str = Field(
+        default="HS256",
+        description="JWT verification algorithm.",
+    )
+    default_tenant_id: str = Field(
+        default="local",
+        description="Tenant ID used when auth_enabled is false in local dev.",
+    )
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        description="Comma-separated allowed CORS origins.",
+    )
+    max_upload_size_mb: int = Field(
+        default=25,
+        description="Maximum allowed file upload size in MiB.",
+    )
+    max_web_download_mb: int = Field(
+        default=25,
+        description="Maximum allowed size in MiB when fetching external web documents.",
+    )
+    rate_limit_requests: int = Field(
+        default=30,
+        description="Maximum requests per rate-limit window per tenant/IP.",
+    )
+    rate_limit_window_seconds: int = Field(
+        default=60,
+        description="Duration of the API rate-limit window in seconds.",
+    )
+
     # ── Parsing & Web Tools ──────────────────────────────────────────
     llama_parse_api_key: str | None = Field(default=None)
     tavily_api_key: str | None = Field(default=None)
@@ -75,23 +135,23 @@ class Settings(BaseSettings):
     # ── Model Configuration ──────────────────────────────────────────
     groq_model: str = Field(
         default="openai/gpt-oss-120b",
-        description="Primary Groq chat model (verify against console.groq.com).",
+        description="Primary Groq flagship chat model.",
     )
     groq_fallback_model: str = Field(
-        default="openai/gpt-oss-120b",
-        description="Secondary Groq chat model for lightweight internal chains.",
+        default="openai/gpt-oss-20b",
+        description="Fast/lightweight Groq chat model for internal routing/grading chains.",
     )
     gemini_model: str = Field(
-        default="gemini-2.5-flash",
-        description="Google Gemini model used as a secondary fallback LLM.",
+        default="gemini-4-helium",
+        description="Google Gemini model used as the secondary fallback LLM.",
     )
     gemini_thinking_level: str | None = Field(
         default=None,
         description="Optional thinking level passed to Gemini only when explicitly set.",
     )
     cohere_model: str = Field(
-        default="command-a-03-2025",
-        description="Cohere model used as a tertiary fallback LLM.",
+        default="command-a-plus-05-2026",
+        description="Cohere model used as the tertiary fallback LLM.",
     )
     embedding_model: str = Field(
         default="all-MiniLM-L6-v2",
@@ -149,6 +209,18 @@ class Settings(BaseSettings):
         default=3,
         description="Maximum retries on transient LLM failures.",
     )
+    llm_timeout_seconds: float = Field(
+        default=45.0,
+        description="Per-call HTTP timeout for LLM provider requests.",
+    )
+    circuit_breaker_failure_threshold: int = Field(
+        default=3,
+        description="Consecutive transient failures before temporarily skipping a provider.",
+    )
+    circuit_breaker_cooldown_seconds: float = Field(
+        default=60.0,
+        description="Seconds before a tripped provider circuit breaker is retried.",
+    )
 
     # ── SEC EDGAR ────────────────────────────────────────────────────
     sec_edgar_email: str = Field(
@@ -168,7 +240,7 @@ class Settings(BaseSettings):
             raise ValueError("embedding_dimension must be positive")
         return v
 
-    # ── Computed Paths ───────────────────────────────────────────────
+    # ── Computed Paths & Lists ───────────────────────────────────────
     @property
     def project_root(self) -> Path:
         """Absolute path to the project root directory."""
@@ -199,6 +271,27 @@ class Settings(BaseSettings):
         path = _PROJECT_ROOT / "data" / "cache"
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def resolved_upload_staging_dir(self) -> Path:
+        """Directory for staging uploaded files between API and ARQ worker."""
+        path = (
+            Path(self.upload_staging_dir)
+            if self.upload_staging_dir
+            else (_PROJECT_ROOT / "data" / "cache" / "uploads")
+        )
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Parsed list of explicit allowed CORS origins."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def sec_user_agent(self) -> str:
+        """SEC EDGAR compliant User-Agent header."""
+        return f"{self.sec_edgar_company} ({self.sec_edgar_email})"
 
     def has_groq_key(self) -> bool:
         """Return *True* if a Groq API key is configured."""

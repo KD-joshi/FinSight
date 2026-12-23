@@ -98,7 +98,10 @@ def _init_llm():
     from finsight.utils.llm_provider import get_llm_with_fallback
 
     primary_llm = get_llm_with_fallback()
-    small_llm = get_llm_with_fallback(max_tokens=settings.small_llm_max_tokens)
+    small_llm = get_llm_with_fallback(
+        use_small_model=True,
+        max_tokens=settings.small_llm_max_tokens,
+    )
     logger.info("LLM providers initialized with configured fallback chain.")
     return primary_llm, small_llm
 
