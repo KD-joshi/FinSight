@@ -54,7 +54,7 @@ def test_json_log_formatter_includes_context_and_redacts():
 
 def test_golden_dataset_loads_all_categories():
     cases = load_golden_dataset()
-    assert len(cases) == 24
+    assert len(cases) >= 100
     categories = {c["category"] for c in cases}
     for required in (
         "single_hop_filing",

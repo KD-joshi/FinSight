@@ -12,6 +12,7 @@ from arq.connections import RedisSettings
 from finsight.config import settings
 from finsight.db import Database
 from finsight.ingestion.document_processor import chunk_document
+from finsight.ingestion.llama_parser import get_llama_api_key, parse_file_to_markdown
 from finsight.ingestion.vector_store import ingest_documents
 from finsight.utils.query_cache import query_cache
 
@@ -24,18 +25,14 @@ async def _parse_and_ingest_sync(
     filename: str,
     namespace: str,
 ) -> int:
-    """Run blocking LlamaParse + chunking + Pinecone upsert off the event loop."""
-    from llama_parse import LlamaParse
+    """Run blocking LlamaCloud parsing + chunking + Pinecone upsert off the event loop."""
+    if not get_llama_api_key():
+        raise RuntimeError("LLAMA_CLOUD_API_KEY / LLAMA_PARSE_API_KEY is not configured.")
 
-    if not settings.llama_parse_api_key:
-        raise RuntimeError("LLAMA_PARSE_API_KEY is not configured.")
-
-    parser = LlamaParse(api_key=settings.llama_parse_api_key, result_type="markdown")
-    parsed_docs = await asyncio.to_thread(parser.load_data, file_path)
-    if not parsed_docs:
+    markdown_text = await asyncio.to_thread(parse_file_to_markdown, file_path)
+    if not markdown_text.strip():
         raise ValueError("Failed to extract text from the uploaded document.")
 
-    markdown_text = "\n".join(doc.text for doc in parsed_docs)
     metadata = {"source": filename, "title": filename, "type": "user_upload"}
     chunks = await asyncio.to_thread(chunk_document, markdown_text, metadata=metadata)
     if not chunks:

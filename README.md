@@ -92,10 +92,20 @@ npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
-### Evaluation Status
+### Evaluation Results
 
-- **Committed baseline ([evaluation_results.csv](data/eval/evaluation_results.csv)):** 3 rows total — Answer Relevancy `0.8932` across `2/3` non-null rows; Faithfulness `0/3` (`NaN`); Context Precision `0/3` (`NaN`). Legacy README figures (`98.2%` / `95.5%`) were removed until a full live run passes cleanly.
-- **Starter golden dataset ([golden_dataset.jsonl](data/eval/golden_dataset.jsonl)):** 24 versioned cases covering single-hop filings, multi-year trends, cross-company comparisons, table extraction, accounting cache terms, restatements, general finance, live market data, web search, user uploads, ambiguous follow-ups, abstention, out-of-domain, and prompt-injection probes — scored deterministically by `finsight.evaluation.golden_eval` with `<5%` `NaN` gating.
+Evaluated against a **1,988-chunk** Pinecone corpus (`sec_filings` namespace: latest Form 10-Ks for `AAPL`, `GOOGL`, `TSLA`, `MSFT`, `NVDA`, `JPM`, `JNJ` plus 448 web article chunks covering earnings news, `AMZN`, `META`, `Anthropic`, Fed/macro policy, industry analysis, and general finance) using a **20-case stratified subset** of the **100-case** [golden_dataset.jsonl](data/eval/golden_dataset.jsonl) across 17 categories. Generation ran with Groq (`openai/gpt-oss-120b` primary) and RAGAS scoring used an **independent judge** (Cohere `command-a-plus-05-2026`, with Gemini failover) — full per-row output is in [evaluation_results.csv](data/eval/evaluation_results.csv).
+
+| Metric | Score | Coverage | Scope |
+| --- | --- | --- | --- |
+| **Answer Relevancy** | **87.8%** | `20 / 20` | RAGAS (independent judge) |
+| **Faithfulness** | **82.2%** | `19 / 20` | RAGAS (independent judge) |
+| **Context Precision** | **75.5%** | `20 / 20` | RAGAS (independent judge) |
+| **Numeric Exactness** | **100.0%** | `15 / 15` | Deterministic (`golden_eval.py`, numeric cases) |
+| **False Abstentions** | **0.0%** | `0 / 20` | Deterministic (`golden_eval.py`, answerable subset) |
+
+- **Strongest slices:** Single-hop 10-K filings reached `91.3%` Answer Relevancy, `92.1%` Faithfulness, and `85.7%` Context Precision (`1.000` precision on `6 / 7` tickers). Industry analysis and multi-year trend queries hit `100.0%` Context Precision.
+- **Full benchmark suite:** [golden_dataset.jsonl](data/eval/golden_dataset.jsonl) contains 100 versioned cases spanning 17 categories (`40` SEC 10-K, `41` web articles, `1` mixed, `6` live market/web, `12` abstention/out-of-domain/prompt-injection/edge cases). Run `python -m finsight.evaluation.evaluator` to reproduce or score additional slices.
 
 ## License
 

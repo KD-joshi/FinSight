@@ -8,11 +8,11 @@ import re
 import tempfile
 
 from langchain_core.documents import Document
-from llama_parse import LlamaParse
 from tavily import TavilyClient
 
 from finsight.config import settings
 from finsight.ingestion.document_processor import chunk_document
+from finsight.ingestion.llama_parser import get_llama_api_key, parse_file_to_markdown
 from finsight.ingestion.vector_store import get_vector_store
 from finsight.tools.safe_http import (
     DownloadTooLargeError,
@@ -46,12 +46,12 @@ def surf_and_ingest(
 ) -> list[Document]:
     """Search the web via Tavily, safely fetch PDFs/HTML, and ingest chunks into Pinecone."""
     extra_metadata = extra_metadata or {}
-    if not settings.tavily_api_key or not settings.llama_parse_api_key:
-        logger.error("Missing API keys for Tavily or LlamaParse.")
+    llama_api_key = get_llama_api_key()
+    if not settings.tavily_api_key or not llama_api_key:
+        logger.error("Missing API keys for Tavily or LlamaCloud.")
         return []
 
     tavily = TavilyClient(api_key=settings.tavily_api_key)
-    parser = LlamaParse(api_key=settings.llama_parse_api_key, result_type="markdown")
     vector_store = get_vector_store(namespace)
     max_bytes = settings.max_web_download_mb * 1024 * 1024
     headers = {"User-Agent": settings.sec_user_agent}
@@ -117,10 +117,9 @@ def surf_and_ingest(
                             tmp.write(resp.content)
                             tmp_path = tmp.name
 
-                        logger.info("Parsing PDF with LlamaParse...")
-                        parsed_docs = parser.load_data(tmp_path)
-                        if parsed_docs:
-                            markdown_text = "\n".join(d.text for d in parsed_docs)
+                        logger.info("Parsing PDF with LlamaCloud (tier=%s)...", settings.llama_parse_tier)
+                        markdown_text = parse_file_to_markdown(tmp_path, api_key=llama_api_key)
+                        if markdown_text.strip():
                             metadata = {
                                 "source": resp.final_url,
                                 "title": title,

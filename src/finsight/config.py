@@ -124,6 +124,11 @@ class Settings(BaseSettings):
 
     # ── Parsing & Web Tools ──────────────────────────────────────────
     llama_parse_api_key: str | None = Field(default=None)
+    llama_cloud_api_key: str | None = Field(default=None)
+    llama_parse_tier: str = Field(
+        default="cost_effective",
+        description="LlamaCloud v2 parse tier ('fast'=1 cr/pg, 'cost_effective'=3 cr/pg, 'agentic'=10 cr/pg).",
+    )
     tavily_api_key: str | None = Field(default=None)
 
     # ── LangSmith Observability ──────────────────────────────────────

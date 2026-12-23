@@ -5,7 +5,7 @@ from __future__ import annotations
 from langchain_core.documents import Document
 from scripts import reingest_session
 
-from finsight.evaluation import generate_dataset, langsmith_eval
+from finsight.evaluation import evaluator, generate_dataset, langsmith_eval
 from finsight.ingestion import ingest
 
 
@@ -82,3 +82,46 @@ def test_langsmith_eval_uses_unique_thread_id_per_example(monkeypatch):
     out2 = langsmith_eval.predict({"question": "Q2"}, namespace="sec_filings")
     assert out1["thread_id"] != out2["thread_id"]
     assert len(set(seen_threads)) == 2
+
+
+def test_build_judge_llm_excludes_primary_groq(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from langchain_core.prompt_values import StringPromptValue
+
+    called: list[str] = []
+
+    class FakeLLM:
+        def __init__(self, name: str):
+            self.name = name
+
+        def invoke(self, prompt: str, **kwargs):
+            return AIMessage(
+                content=[{"type": "reasoning", "reasoning": "hidden"}, {"type": "text", "text": f"ok from {self.name}"}],
+                response_metadata={"finish_reason": "COMPLETE"},
+            )
+
+    monkeypatch.setattr(evaluator, "get_fallback_llm", lambda **kw: called.append("gemini") or FakeLLM("gemini"))
+    monkeypatch.setattr(evaluator, "get_cohere_llm", lambda **kw: called.append("cohere") or FakeLLM("cohere"))
+
+    llm, label = evaluator.build_judge_llm("cohere")
+    assert label == "cohere->gemini"
+    assert isinstance(llm, evaluator.CleanJudgeLLM)
+    assert called == ["cohere", "gemini"]
+
+    result = llm.generate_text(StringPromptValue(text="hi"))
+    assert result.generations[0][0].text == "ok from cohere"
+    assert llm.is_finished(result) is True
+
+
+def test_load_eval_rows_jsonl_filters_references(tmp_path):
+    ds = tmp_path / "golden.jsonl"
+    ds.write_text(
+        '{"id":"1","category":"sec","question":"Q1","reference":"Ref 1"}\n'
+        '{"id":"2","category":"sec","question":"Q2","reference":""}\n',
+        encoding="utf-8",
+    )
+    all_rows = evaluator.load_eval_rows(ds)
+    ref_rows = evaluator.load_eval_rows(ds, require_reference=True)
+    assert len(all_rows) == 2
+    assert len(ref_rows) == 1
+    assert ref_rows[0]["id"] == "1"

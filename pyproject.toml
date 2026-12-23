@@ -29,7 +29,7 @@ dependencies = [
     "sentence-transformers>=3.0.0",
     "FlashRank>=0.2.10",
     # Ingestion & parsing
-    "llama-parse>=0.5.11",
+    "llama-cloud>=2.8",
     "sec-edgar-downloader>=5.1.0",
     "python-multipart>=0.0.19",
     "beautifulsoup4>=4.12.0",
