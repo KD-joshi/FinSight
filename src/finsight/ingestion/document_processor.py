@@ -41,6 +41,30 @@ _ITEM_HEADING_PATTERN = re.compile(
     r"^(item\s+(?:1a|1b|1c|1|2|3|4|5|6|7a|7|8|9a|9b|9|10|11|12|13|14|15)\b[^\n]{0,120})",
     re.IGNORECASE,
 )
+_BOILERPLATE_SEC_PATTERN = re.compile(
+    r"(title of each class|trading symbol\(s\)|name of each exchange on which registered|"
+    r"pursuant to the requirements of section 13|power of attorney|exhibit index|"
+    r"securities registered pursuant to section 12\(b\)|"
+    r"indicate by check mark whether the registrant)",
+    re.IGNORECASE,
+)
+_TOC_LINE_PATTERN = re.compile(r"\|\s*item\s+\d+[a-z]?\.?\s*\|.*\|\s*\d{1,3}\s*\|", re.IGNORECASE)
+
+
+def is_boilerplate_sec_chunk(text: str) -> bool:
+    """Return *True* for SEC cover-page, ToC, signature, and exchange-listing boilerplate."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if _BOILERPLATE_SEC_PATTERN.search(stripped):
+        return True
+    toc_hits = len(_TOC_LINE_PATTERN.findall(stripped))
+    if toc_hits >= 2:
+        return True
+    lowered = stripped.lower()
+    if "table of contents" in lowered and len(re.findall(r"\bitem\s+\d+", lowered)) >= 3:
+        return True
+    return False
 
 
 # ======================================================================
@@ -390,6 +414,7 @@ def process_filing_directory(
     extra_metadata: dict[str, Any] | None = None,
     chunk_size: int | None = None,
     chunk_overlap: int | None = None,
+    filter_boilerplate: bool = True,
 ) -> list[Document]:
     dir_path = Path(dir_path).resolve()
     if not dir_path.exists():
@@ -421,6 +446,11 @@ def process_filing_directory(
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
             )
+            if filter_boilerplate:
+                before = len(docs)
+                docs = [d for d in docs if not is_boilerplate_sec_chunk(d.page_content)]
+                if before != len(docs):
+                    logger.info("Filtered %d boilerplate chunk(s) from %s", before - len(docs), file_path.name)
             all_documents.extend(docs)
             logger.info("Processed %s → %d chunks", file_path.name, len(docs))
         except Exception as exc:  # noqa: BLE001

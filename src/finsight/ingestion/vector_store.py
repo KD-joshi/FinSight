@@ -84,6 +84,7 @@ def ingest_documents(
     source_id: str | None = None,
     version: str = "v1",
     ids: list[str] | None = None,
+    mirror_fts: bool | None = None,
 ) -> int:
     """Idempotently embed documents and upsert them into Pinecone."""
     if not documents:
@@ -122,6 +123,24 @@ def ingest_documents(
     except Exception as exc:
         logger.error("Ingestion failed after %d/%d documents: %s", total_ingested, len(documents), exc)
         raise RuntimeError(f"Document ingestion failed: {exc}") from exc
+
+    should_mirror = settings.fts_enabled if mirror_fts is None else mirror_fts
+    if should_mirror:
+        try:
+            from finsight.db import register_document_chunks_sync
+
+            mirrored = register_document_chunks_sync(
+                namespace=namespace,
+                documents=documents,
+                version=version,
+            )
+            logger.info("Mirrored %d chunk(s) into Postgres FTS for namespace '%s'.", mirrored, namespace)
+        except Exception:
+            logger.warning(
+                "Could not mirror chunks to Postgres FTS for namespace '%s'; Pinecone upsert succeeded.",
+                namespace,
+                exc_info=True,
+            )
 
     query_cache.bump_scope_revision(namespace)
     logger.info("Ingested %d document(s) into Pinecone namespace '%s'.", total_ingested, namespace)

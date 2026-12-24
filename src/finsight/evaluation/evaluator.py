@@ -225,7 +225,9 @@ def _collect_agent_predictions(
                 config={
                     "configurable": {
                         "thread_id": eval_thread_id,
-                        "skip_human_consent": True,
+                        "skip_human_consent": allow_web_fallback,
+                        "disable_web_search": not allow_web_fallback,
+                        "disable_cache": True,
                     }
                 },
             )
@@ -239,6 +241,7 @@ def _collect_agent_predictions(
                 "retrieved_contexts": [doc.page_content for doc in docs],
                 "citations": list(result.get("citations", []) or []),
                 "route": result.get("route", "unknown"),
+                "web_search_used": bool(result.get("web_search_used", False)),
                 "sources": [doc.metadata.get("source", "") for doc in docs],
             }
         except Exception as exc:

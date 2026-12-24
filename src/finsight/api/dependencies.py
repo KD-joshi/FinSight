@@ -14,7 +14,7 @@ from fastapi import Request
 from finsight.agents.graph import build_rag_agent
 from finsight.api.rate_limit import RateLimiter
 from finsight.config import settings
-from finsight.db import Database, open_postgres_checkpointer
+from finsight.db import Database, make_sync_fts_search, open_postgres_checkpointer
 from finsight.rag.retriever import HybridRetriever
 from finsight.utils.llm_provider import get_llm_with_fallback
 from finsight.utils.query_cache import RedisQueryCache, query_cache
@@ -32,7 +32,8 @@ def build_agent_instance(*, checkpointer: Any | None = None):
         use_small_model=True,
         max_tokens=settings.small_llm_max_tokens,
     )
-    retriever = HybridRetriever(documents=[], k=60)
+    fts_search_fn = make_sync_fts_search(settings.database_url) if settings.fts_enabled else None
+    retriever = HybridRetriever(documents=[], k=60, fts_search_fn=fts_search_fn)
     return build_rag_agent(retriever, primary_llm, small_llm, checkpointer=checkpointer)
 
 

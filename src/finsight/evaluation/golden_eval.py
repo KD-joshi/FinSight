@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from finsight.config import settings
-from finsight.rag.verifier import _parse_scaled_numbers, _values_match
+from finsight.rag.verifier import (
+    _parse_scaled_numbers,
+    _values_match,
+    normalize_citation_tags,
+)
 
 _CITATION_RE = re.compile(r"\[C(\d+)\]")
 _ABSTAIN_PHRASES = (
@@ -51,7 +55,7 @@ def _looks_like_abstention(text: str) -> bool:
 
 def score_case(case: dict[str, Any], prediction: dict[str, Any]) -> dict[str, float | None]:
     """Score one golden case deterministically without LLM self-preference bias."""
-    answer = str(prediction.get("answer") or "")
+    answer = normalize_citation_tags(str(prediction.get("answer") or ""))
     citations = prediction.get("citations") or []
     valid_ids = {c.get("citation_id") for c in citations if isinstance(c, dict)}
     route = prediction.get("route")

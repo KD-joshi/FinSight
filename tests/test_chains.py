@@ -61,3 +61,21 @@ def test_structured_chain_validates_with_pydantic_via_json_fallback():
         "answers_question": True,
         "reasoning": "Mismatch",
     }
+
+
+def test_wrap_model_structured_prefers_json_mode_with_fallback():
+    seen: list[tuple] = []
+
+    class JsonModeModel:
+        def with_structured_output(self, schema, method=None):
+            seen.append((schema.__name__, method))
+            return "wrapped"
+
+    class LegacyModel:
+        def with_structured_output(self, schema):
+            seen.append((schema.__name__, "default"))
+            return "legacy"
+
+    assert chains._wrap_model_structured(JsonModeModel(), chains.RouterOutput) == "wrapped"
+    assert chains._wrap_model_structured(LegacyModel(), chains.RouterOutput) == "legacy"
+    assert seen == [("RouterOutput", "json_mode"), ("RouterOutput", "default")]

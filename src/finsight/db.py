@@ -699,3 +699,212 @@ class Database:
 async def open_postgres_checkpointer(dsn: str | None = None):
     """Return an async context manager yielding a ready ``AsyncPostgresSaver``."""
     return AsyncPostgresSaver.from_conn_string(dsn or settings.database_url)
+
+
+# ======================================================================
+# Synchronous Postgres FTS Helpers (used by HybridRetriever & ingestion)
+# ======================================================================
+
+def _extract_fts_filters(filter_dict: dict[str, Any] | None) -> tuple[str | None, str | None, str | None]:
+    """Extract scalar ``(ticker, fiscal_year, doc_type)`` filters from Pinecone-style dicts."""
+    if not filter_dict:
+        return None, None, None
+
+    ticker: str | None = None
+    fiscal_year: str | None = None
+    doc_type: str | None = None
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal ticker, fiscal_year, doc_type
+        for key, val in node.items():
+            if key == "$and" and isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        _walk(item)
+            elif key == "ticker" and isinstance(val, str) and not ticker:
+                ticker = val.upper()
+            elif key == "fiscal_year" and val is not None and not isinstance(val, dict) and not fiscal_year:
+                fiscal_year = str(val)
+            elif key == "type" and isinstance(val, str) and not doc_type:
+                doc_type = val
+
+    _walk(filter_dict)
+    return ticker, fiscal_year, doc_type
+
+
+def search_chunks_fts_sync(
+    *,
+    query: str,
+    namespaces: list[str],
+    top_k: int = 20,
+    filter_dict: dict[str, Any] | None = None,
+    dsn: str | None = None,
+) -> list[Any]:
+    """Synchronous ``psycopg`` wrapper for PostgreSQL ``tsvector`` lexical search."""
+    if not query.strip() or not namespaces:
+        return []
+
+    import re as _re
+
+    import psycopg
+    from langchain_core.documents import Document
+
+    ticker, fiscal_year, doc_type = _extract_fts_filters(filter_dict)
+    filters_sql: list[str] = ["namespace = ANY(%s::text[])"]
+    filter_params: list[Any] = [namespaces]
+    if ticker:
+        filters_sql.append("(metadata_json->>'ticker' = %s OR metadata_json->>'ticker' IS NULL)")
+        filter_params.append(ticker)
+    if fiscal_year:
+        filters_sql.append("(metadata_json->>'fiscal_year' = %s OR metadata_json->>'fiscal_year' IS NULL)")
+        filter_params.append(fiscal_year)
+    if doc_type:
+        filters_sql.append("metadata_json->>'type' = %s")
+        filter_params.append(doc_type)
+
+    target_dsn = dsn or settings.database_url
+    where_clause = " AND ".join(filters_sql)
+
+    with psycopg.connect(target_dsn, connect_timeout=2) as conn:
+        with conn.cursor() as cur:
+            def _run(tsquery_expr: str, query_param: str):
+                sql = f"""
+                    SELECT chunk_id, content, metadata_json,
+                           ts_rank_cd(search_tsv, {tsquery_expr}) AS rank
+                    FROM document_chunks
+                    WHERE search_tsv @@ {tsquery_expr} AND {where_clause}
+                    ORDER BY rank DESC
+                    LIMIT %s
+                """
+                cur.execute(sql, (query_param, *filter_params, top_k))
+                return cur.fetchall()
+
+            rows = _run("websearch_to_tsquery('english', %s)", query)
+            if not rows:
+                tokens = [t for t in _re.findall(r"[a-zA-Z0-9]+", query) if len(t) >= 2]
+                if tokens:
+                    or_query = " | ".join(dict.fromkeys(tokens))
+                    rows = _run("to_tsquery('english', %s)", or_query)
+
+    docs: list[Document] = []
+    for chunk_id, content, metadata_json, rank in rows:
+        meta = json.loads(metadata_json) if isinstance(metadata_json, str) else dict(metadata_json or {})
+        meta["chunk_id"] = chunk_id
+        meta["fts_score"] = float(rank)
+        docs.append(Document(page_content=content, metadata=meta))
+    return docs
+
+
+def make_sync_fts_search(dsn: str | None = None):
+    """Return a ``HybridRetriever``-compatible sync FTS callback."""
+    target_dsn = dsn or settings.database_url
+
+    def _fts_fn(
+        *,
+        query: str,
+        namespaces: list[str],
+        top_k: int = 20,
+        filter_dict: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        return search_chunks_fts_sync(
+            query=query,
+            namespaces=namespaces,
+            top_k=top_k,
+            filter_dict=filter_dict,
+            dsn=target_dsn,
+        )
+
+    return _fts_fn
+
+
+def register_document_chunks_sync(
+    *,
+    namespace: str,
+    documents: list[Any],
+    version: str = "v1",
+    dsn: str | None = None,
+) -> int:
+    """Best-effort sync mirror of ingested LangChain ``Document`` chunks into Postgres FTS."""
+    if not documents:
+        return 0
+
+    import hashlib
+
+    import psycopg
+
+    target_dsn = dsn or settings.database_url
+    grouped: dict[str, list[Any]] = {}
+    for doc in documents:
+        meta = doc.metadata or {}
+        src = str(
+            meta.get("source_id")
+            or meta.get("accession_number")
+            or meta.get("source")
+            or meta.get("source_file")
+            or "unknown"
+        )
+        grouped.setdefault(src, []).append(doc)
+
+    total = 0
+    with psycopg.connect(target_dsn, connect_timeout=2) as conn:
+        with conn.cursor() as cur:
+            for source_id, docs in grouped.items():
+                first_meta = docs[0].metadata or {}
+                doc_id = hashlib.sha256(f"{namespace}:{source_id}:{version}".encode()).hexdigest()[:32]
+                cur.execute(
+                    """
+                    INSERT INTO documents (
+                        doc_id, namespace, source_id, title, ticker, cik,
+                        form_type, fiscal_year, fiscal_period, version, trust_tier, chunk_count
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (doc_id) DO UPDATE SET
+                        title = EXCLUDED.title,
+                        ticker = EXCLUDED.ticker,
+                        cik = EXCLUDED.cik,
+                        form_type = EXCLUDED.form_type,
+                        fiscal_year = EXCLUDED.fiscal_year,
+                        fiscal_period = EXCLUDED.fiscal_period,
+                        trust_tier = EXCLUDED.trust_tier,
+                        chunk_count = EXCLUDED.chunk_count,
+                        created_at = NOW()
+                    """,
+                    (
+                        doc_id,
+                        namespace,
+                        source_id,
+                        first_meta.get("title"),
+                        first_meta.get("ticker"),
+                        first_meta.get("cik"),
+                        first_meta.get("filing_type") or first_meta.get("form_type"),
+                        str(first_meta["fiscal_year"]) if first_meta.get("fiscal_year") is not None else None,
+                        first_meta.get("fiscal_period"),
+                        str(first_meta.get("version") or version),
+                        first_meta.get("trust_tier"),
+                        len(docs),
+                    ),
+                )
+                cur.execute("DELETE FROM document_chunks WHERE doc_id = %s", (doc_id,))
+                rows = [
+                    (
+                        str(d.metadata.get("chunk_id") or hashlib.sha256(f"{doc_id}:{i}".encode()).hexdigest()[:48]),
+                        doc_id,
+                        namespace,
+                        int(d.metadata.get("chunk_index", i)),
+                        d.page_content,
+                        json.dumps(d.metadata or {}),
+                    )
+                    for i, d in enumerate(docs)
+                ]
+                cur.executemany(
+                    """
+                    INSERT INTO document_chunks (chunk_id, doc_id, namespace, chunk_index, content, metadata_json)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (chunk_id) DO UPDATE SET
+                        content = EXCLUDED.content,
+                        metadata_json = EXCLUDED.metadata_json
+                    """,
+                    rows,
+                )
+                total += len(rows)
+        conn.commit()
+    return total

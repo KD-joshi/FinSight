@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from finsight.tools.calculator import UnsafeExpressionError, calculate
+from finsight.tools.calculator import (
+    UnsafeExpressionError,
+    calculate,
+    maybe_evaluate_query_math,
+)
 
 
 def test_arithmetic_and_finance_helpers():
@@ -39,3 +43,24 @@ def test_division_by_zero_raises():
 def test_unsafe_expressions_are_blocked(bad_expr):
     with pytest.raises(UnsafeExpressionError):
         calculate(bad_expr)
+
+
+def test_maybe_evaluate_query_math_handles_formulas_and_dcf():
+    res_fn = maybe_evaluate_query_math("What is pct_change(200, 250)?")
+    assert res_fn is not None and res_fn.value == 25.0
+
+    res_calc = maybe_evaluate_query_math("Calculate (9 - 3) / (9 - 4)")
+    assert res_calc is not None and res_calc.value == 1.2
+
+    res_dcf_g = maybe_evaluate_query_math(
+        "With a WACC of 9%, how does increasing the perpetual growth rate (g) from 3% to 4% affect terminal value?"
+    )
+    assert res_dcf_g is not None and res_dcf_g.value == 20.0
+    assert "6%" in res_dcf_g.formula_summary and "5%" in res_dcf_g.formula_summary
+
+    res_dcf_w = maybe_evaluate_query_math(
+        "How does lowering WACC from 7% to 6.5% affect terminal value with a 2.5% perpetual growth rate?"
+    )
+    assert res_dcf_w is not None and res_dcf_w.value == 12.5
+
+    assert maybe_evaluate_query_math("What was Apple's revenue in FY2024?") is None

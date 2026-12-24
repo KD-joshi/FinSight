@@ -61,6 +61,10 @@ class Settings(BaseSettings):
         default="sec_filings",
         description="Default Pinecone namespace for shared SEC filing ingestion.",
     )
+    fts_enabled: bool = Field(
+        default=True,
+        description="Enable PostgreSQL tsvector lexical search & chunk mirroring for hybrid RRF.",
+    )
 
     # ── Persistence, Queue & Caching (Phase 2) ───────────────────────
     database_url: str = Field(
@@ -185,12 +189,20 @@ class Settings(BaseSettings):
         description="Default number of top documents to retrieve.",
     )
     rerank_top_n: int = Field(
-        default=20,
-        description="Maximum number of documents kept after cross-encoder reranking.",
+        default=8,
+        description="Maximum number of documents kept after cross-encoder reranking for simple queries.",
+    )
+    rerank_complex_top_n: int = Field(
+        default=12,
+        description="Maximum number of documents kept after cross-encoder reranking for complex/multi-hop queries.",
     )
     rerank_score_threshold: float = Field(
         default=0.10,
         description="Minimum FlashRank relevance score [0, 1] to retain a chunk.",
+    )
+    rerank_relative_cutoff: float = Field(
+        default=0.35,
+        description="Keep chunks scoring at least this fraction of the top FlashRank score in each group.",
     )
     rerank_upload_fallback_threshold: float = Field(
         default=0.05,

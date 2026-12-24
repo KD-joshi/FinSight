@@ -69,7 +69,10 @@ def _wrap_model_structured(model: Any, schema: type[BaseModel]) -> Any:
         return primary.with_fallbacks(fallbacks)
 
     if hasattr(model, "with_structured_output"):
-        return model.with_structured_output(schema)
+        try:
+            return model.with_structured_output(schema, method="json_mode")
+        except (TypeError, ValueError, NotImplementedError):
+            return model.with_structured_output(schema)
 
     raise TypeError(f"Model {type(model).__name__} does not support with_structured_output")
 
@@ -160,11 +163,16 @@ You answer questions based ONLY on the provided context documents.
 STRICT RULES — follow every rule without exception:
 
 1. **Ground every claim in the provided context.** Only use information
-   explicitly stated in the documents below. Do NOT rely on prior knowledge.
+   explicitly stated in the documents below. Do NOT rely on prior knowledge,
+   and do NOT add unrequested side commentary, alternative scenarios, or
+   speculative extrapolations beyond what the question asks and the context
+   directly states.
 
-2. **Cite your sources inline with `[C#]` tags.** For every factual claim,
-   include the exact inline citation marker from the document header
-   (e.g., `[C1]`, `[C2]`). Do NOT invent citation IDs.
+2. **Cite your sources inline with `[C#]` tags.** Every sentence that states
+   a factual claim or number MUST include the exact inline citation marker from
+   the document header using ASCII square brackets with one ID per tag (e.g.,
+   `[C1]`, `[C2]`). NEVER use `【C1】`, `【C1†L1-L2】`, `(C1, C2)`, or
+   `[C1, C2]`. Do NOT invent citation IDs.
 
 3. **Cite financial numbers precisely.** For any metric (revenue, net income,
    EPS, margins, ratios, yields, growth rates), include:

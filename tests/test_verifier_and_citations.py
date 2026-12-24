@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from langchain_core.documents import Document
 
-from finsight.rag.verifier import build_structured_citations, verify_citations_and_numbers
+from finsight.rag.verifier import (
+    build_structured_citations,
+    normalize_citation_tags,
+    verify_citations_and_numbers,
+)
 
 
 def test_build_structured_citations_assigns_sequential_ids():
@@ -51,3 +55,39 @@ def test_verifier_catches_invalid_citation_and_hallucinated_number():
     assert report.passed is False
     assert report.invalid_citations == ["C9"]
     assert "$512.0 billion" in report.unsupported_numbers
+
+
+def test_normalize_citation_tags_handles_alternate_llm_formats():
+    raw = (
+        "Revenue hit $391B【C1】 and capex was $200B【C3†L2-L4】【C4†L1-L2】 "
+        "with margins improving (C1, C2) and guidance [C5, C6] (CY2025) (Class A)."
+    )
+    normalized = normalize_citation_tags(raw)
+    assert normalized == (
+        "Revenue hit $391B[C1] and capex was $200B[C3][C4] "
+        "with margins improving [C1], [C2] and guidance [C5], [C6] (CY2025) (Class A)."
+    )
+
+
+def test_verifier_normalizes_unicode_tags_and_enforces_require_citations():
+    docs = [Document(page_content="Apple FY2024 revenue was $391B.", metadata={"source": "10-K"})]
+    cits = build_structured_citations(docs)
+
+    # Alternate valid tag passes and invalid unicode tag is caught
+    assert verify_citations_and_numbers("Revenue was $391B【C1】.", cits, docs, require_citations=True).passed is True
+    bad = verify_citations_and_numbers("Revenue was $391B【C9†L1-L2】.", cits, docs, require_citations=True)
+    assert bad.passed is False
+    assert bad.invalid_citations == ["C9"]
+
+    # Missing citations fail when require_citations=True (except abstention)
+    missing = verify_citations_and_numbers("Revenue was $391B.", cits, docs, require_citations=True)
+    assert missing.passed is False
+    assert "Missing inline [C#] citations" in missing.reasoning
+
+    abstain = verify_citations_and_numbers(
+        "Based on the available documents, I don't have enough information to answer.",
+        cits,
+        docs,
+        require_citations=True,
+    )
+    assert abstain.passed is True

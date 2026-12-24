@@ -203,3 +203,128 @@ def test_surf_and_ingest_node_uses_injected_analyzer(monkeypatch):
     }]
     assert out["web_search_attempted"] is True
     assert out["cache_revision"] == 2
+
+
+def test_route_query_preserves_web_flag_and_honors_eval_config(monkeypatch):
+    lookups: list[bool] = []
+    monkeypatch.setattr(
+        g.query_cache,
+        "lookup",
+        lambda *args, **kwargs: (lookups.append(bool(kwargs.get("bypass"))), (0, None))[1],
+    )
+    router = RunnableLambda(lambda _: {"complexity": "explicit_web_search", "reasoning": "web"})
+    node = g._make_route_query(router)
+
+    out_disabled = node(
+        {"question": "Search the web for Nvidia earnings", "session_id": "s1"},
+        config={"configurable": {"disable_web_search": True, "disable_cache": True}},
+    )
+    assert lookups == [True]
+    assert out_disabled["route"] == "simple"
+    assert out_disabled["web_search_attempted"] is True
+    assert out_disabled["web_search_used"] is False
+
+    router_simple = RunnableLambda(lambda _: {"complexity": "simple", "reasoning": "lookup"})
+    node_simple = g._make_route_query(router_simple)
+    out_preserved = node_simple(
+        {"question": "Apple FY2024 revenue", "session_id": "s1", "web_search_attempted": True},
+    )
+    assert out_preserved["web_search_attempted"] is True
+
+
+def test_ask_human_consent_preserves_semantic_route(monkeypatch):
+    approved = g.ask_human_consent(
+        {"route": "complex", "question": "Compare AAPL and MSFT"},
+        config={"configurable": {"skip_human_consent": True}},
+    )
+    assert "route" not in approved
+    assert approved["human_consent"] is True
+    assert approved["web_search_used"] is True
+    assert g._should_surf_or_end({**approved, "route": "complex"}) == "surf_and_ingest_node"
+
+    disabled = g.ask_human_consent(
+        {"route": "simple", "question": "Apple revenue"},
+        config={"configurable": {"disable_web_search": True, "skip_human_consent": True}},
+    )
+    assert "route" not in disabled
+    assert disabled["human_consent"] is False
+    assert disabled["web_search_attempted"] is True
+    assert g._should_surf_or_end({**disabled, "route": "simple"}) == "END"
+
+    monkeypatch.setattr("langgraph.types.interrupt", lambda msg: False)
+    cancelled = g.ask_human_consent(
+        {"route": "complex", "question": "Compare AAPL and MSFT"},
+        config={"configurable": {}},
+    )
+    assert "route" not in cancelled
+    assert cancelled["consent_cancelled"] is True
+    assert g._should_surf_or_end({**cancelled, "route": "complex"}) == "END"
+
+
+def test_generate_normalizes_citations_and_finalize_respects_disable_cache(monkeypatch):
+    writes: list[tuple] = []
+    monkeypatch.setattr(g.query_cache, "set", lambda *args, **kwargs: writes.append((args, kwargs)))
+
+    docs = [Document(page_content="Apple revenue was $391B in FY2024.", metadata={"source": "10-K"})]
+    gen_node = g._make_generate(RunnableLambda(lambda _: "Apple earned $391B【C1†L1-L2】."))
+    gen_out = gen_node({"question": "Apple revenue?", "documents": docs})
+    assert gen_out["draft_generation"] == "Apple earned $391B[C1]."
+
+    finalize_node = g._make_finalize_answer()
+    finalize_node(
+        {
+            "question": "Apple revenue?",
+            "draft_generation": "Apple earned $391B【C1】.",
+            "verification_passed": True,
+            "documents": docs,
+            "session_id": "s1",
+            "cache_revision": 0,
+        },
+        config={"configurable": {"disable_cache": True}},
+    )
+    assert writes == []
+
+
+def test_filter_scored_group_applies_relative_cutoff_and_upload_floor():
+    d_top = Document(page_content="Strong match", metadata={"type": "sec_filing"})
+    d_mid = Document(page_content="Decent match", metadata={"type": "sec_filing"})
+    d_tail = Document(page_content="Weak tail", metadata={"type": "sec_filing"})
+    d_upload = Document(page_content="User PDF", metadata={"type": "user_upload"})
+
+    kept = g._filter_scored_group(
+        [(d_top, 0.90), (d_mid, 0.40), (d_tail, 0.20), (d_upload, 0.08)],
+        threshold=0.10,
+        relative_cutoff=0.35,  # effective floor = max(0.10, 0.315) = 0.315
+        is_upload_query=True,
+        upload_floor=0.05,
+    )
+    assert [d.page_content for d, _ in kept] == ["Strong match", "Decent match", "User PDF"]
+
+    # Non-upload query drops both weak tail and low-score upload.
+    kept_std = g._filter_scored_group(
+        [(d_top, 0.90), (d_mid, 0.40), (d_tail, 0.20), (d_upload, 0.08)],
+        threshold=0.10,
+        relative_cutoff=0.35,
+        is_upload_query=False,
+    )
+    assert [d.page_content for d, _ in kept_std] == ["Strong match", "Decent match"]
+
+
+def test_generate_attaches_deterministic_calculator_citation():
+    docs = [Document(page_content="DCF terminal value equals FCF / (WACC - g).", metadata={"source": "guide"})]
+    gen_node = g._make_generate(
+        RunnableLambda(lambda inp: "Denominator falls from 6% to 5%, raising terminal value by 20% [C2].")
+    )
+    out = gen_node({
+        "question": "With a WACC of 9%, how does increasing the perpetual growth rate (g) from 3% to 4% affect TV?",
+        "documents": docs,
+    })
+    assert len(out["documents"]) == 2
+    assert out["citations"][1]["citation_id"] == "C2"
+    assert out["citations"][1]["source"] == "calculator:ast"
+
+    verify_node = g._make_verify_answer(
+        RunnableLambda(lambda _: {"score": "yes", "supported": True, "answers_question": True, "reasoning": "ok"})
+    )
+    ver_out = verify_node({"question": "DCF?", "draft_generation": out["draft_generation"], "documents": out["documents"], "citations": out["citations"]})
+    assert ver_out["verification_passed"] is True

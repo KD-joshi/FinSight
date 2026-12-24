@@ -45,7 +45,11 @@ from finsight.rag.chains import (
     get_prompt_fingerprint_material,
 )
 from finsight.rag.retriever import HybridRetriever, build_retrieval_namespaces
-from finsight.rag.verifier import build_structured_citations, verify_citations_and_numbers
+from finsight.rag.verifier import (
+    build_structured_citations,
+    normalize_citation_tags,
+    verify_citations_and_numbers,
+)
 from finsight.utils.query_cache import query_cache, ttl_for_route
 
 logger = logging.getLogger(__name__)
@@ -331,6 +335,29 @@ def _call_retriever_with_namespaces(
         )
 
 
+def _filter_scored_group(
+    scored: list[tuple[Document, float]],
+    *,
+    threshold: float,
+    relative_cutoff: float,
+    is_upload_query: bool = False,
+    upload_floor: float = 0.05,
+) -> list[tuple[Document, float]]:
+    """Filter a FlashRank-scored group using absolute and relative score floors."""
+    if not scored:
+        return []
+    top_score = max(score for _, score in scored)
+    effective_floor = max(threshold, top_score * max(0.0, relative_cutoff))
+    filtered: list[tuple[Document, float]] = []
+    for doc, score in scored:
+        doc_type = doc.metadata.get("type")
+        if score >= effective_floor:
+            filtered.append((doc, score))
+        elif is_upload_query and doc_type == "user_upload" and score >= upload_floor:
+            filtered.append((doc, score))
+    return filtered
+
+
 def _round_robin_merge(
     groups: list[list[tuple[Document, float]]],
     *,
@@ -401,7 +428,9 @@ class AgentState(TypedDict, total=False):
     error: str
     active_filters: dict[str, Any]
     human_consent: bool
+    consent_cancelled: bool
     web_search_attempted: bool
+    web_search_used: bool
 
 
 # ======================================================================
@@ -416,10 +445,14 @@ def _make_route_query(
     model_fingerprint: str = "",
     default_max_retries: int = 3,
 ):
-    def route_query(state: AgentState) -> AgentState:
+    def route_query(state: AgentState, config: RunnableConfig = None) -> AgentState:  # type: ignore[assignment]
         question = state["question"]
         max_retries = state.get("max_retries", default_max_retries)
         raw_query = state.get("original_question", question)
+        configurable = (config or {}).get("configurable", {})
+        disable_cache = bool(configurable.get("disable_cache", False))
+        disable_web_search = bool(configurable.get("disable_web_search", False))
+        preserved_web_attempted = bool(state.get("web_search_attempted", False)) or disable_web_search
         force_fresh_search = should_bypass_cache(raw_query)
 
         cache_revision, cached = query_cache.lookup(
@@ -427,7 +460,7 @@ def _make_route_query(
             scope_id=state.get("session_id"),
             prompt_fingerprint=prompt_fingerprint,
             model_fingerprint=model_fingerprint,
-            bypass=force_fresh_search,
+            bypass=force_fresh_search or disable_cache,
         )
         if cached:
             try:
@@ -470,7 +503,7 @@ def _make_route_query(
         if route in {"simple", "complex"} and should_use_market_data(raw_query):
             route = "market_data"
 
-        if route == "explicit_web_search":
+        if route == "explicit_web_search" and not disable_web_search:
             return {
                 "route": "explicit_web_search",
                 "current_query": question,
@@ -482,9 +515,13 @@ def _make_route_query(
                 "draft_generation": "",
                 "generation": "",
                 "web_search_attempted": False,
+                "web_search_used": False,
                 "human_consent": True,
+                "consent_cancelled": False,
                 "cache_revision": cache_revision,
             }
+        if route == "explicit_web_search" and disable_web_search:
+            route = "simple"
 
         if route == "out_of_domain":
             if conversational_chain:
@@ -525,7 +562,10 @@ def _make_route_query(
             "generation": "",
             "verification_passed": False,
             "verification_reason": "",
-            "web_search_attempted": False,
+            "web_search_attempted": preserved_web_attempted,
+            "web_search_used": False,
+            "human_consent": False,
+            "consent_cancelled": False,
             "cached_at": None,
             "cache_revision": cache_revision,
         }
@@ -650,8 +690,11 @@ def _make_retrieve_subquery(retriever: HybridRetriever, analyzer_chain, *, ranke
 
         docs = _call_retriever_with_namespaces(retriever, sq, session_id, sq_filters)
         scored = _score_group(active_ranker, RerankRequest, sq, docs)
-        threshold = settings.rerank_score_threshold
-        kept = [(doc, score) for doc, score in scored if score >= threshold][: settings.rerank_top_n]
+        kept = _filter_scored_group(
+            scored,
+            threshold=settings.rerank_score_threshold,
+            relative_cutoff=settings.rerank_relative_cutoff,
+        )[: settings.rerank_top_n]
         return {
             "sub_query_results": [{
                 "plan_id": plan_id,
@@ -673,7 +716,7 @@ def merge_subqueries(state: AgentState) -> AgentState:
     ]
     groups = [item.get("scored_docs", []) for item in raw_results]
     merged_filters = merge_retrieval_filters([item.get("filters") for item in raw_results])
-    documents, relevance_scores = _round_robin_merge(groups, top_n=settings.rerank_top_n)
+    documents, relevance_scores = _round_robin_merge(groups, top_n=settings.rerank_complex_top_n)
     citations = build_structured_citations(documents)
 
     return {
@@ -761,21 +804,25 @@ def _make_rerank_documents(ranker: Any | None = None):
         else:
             grouped[question] = documents
 
+        active_top_n = (
+            settings.rerank_complex_top_n
+            if (has_sub_queries or state.get("route") == "complex")
+            else top_n
+        )
+
         group_ranked: list[list[tuple[Document, float]]] = []
         for group_query, group_docs in grouped.items():
             scored = _score_group(active_ranker, RerankRequest, group_query, group_docs)
-            filtered: list[tuple[Document, float]] = []
-            for doc, score in scored:
-                doc_type = doc.metadata.get("type")
-                if score < threshold:
-                    if is_upload_query and doc_type == "user_upload" and score >= upload_floor:
-                        pass
-                    else:
-                        continue
-                filtered.append((doc, score))
+            filtered = _filter_scored_group(
+                scored,
+                threshold=threshold,
+                relative_cutoff=settings.rerank_relative_cutoff,
+                is_upload_query=is_upload_query,
+                upload_floor=upload_floor,
+            )
             group_ranked.append(filtered)
 
-        relevant_docs, relevance_scores = _round_robin_merge(group_ranked, top_n=top_n)
+        relevant_docs, relevance_scores = _round_robin_merge(group_ranked, top_n=active_top_n)
         return {
             "documents": relevant_docs,
             "all_documents": relevant_docs,
@@ -823,14 +870,40 @@ def _make_generate(generator_chain):
             return {"draft_generation": draft, "citations": []}
 
         citations = state.get("citations") or build_structured_citations(docs_for_generation)
-        context = format_documents_context(docs_for_generation)
+        effective_docs = list(docs_for_generation)
+
+        from finsight.tools.calculator import maybe_evaluate_query_math
+
+        calc_result = maybe_evaluate_query_math(question)
+        calc_added = False
+        if calc_result is not None and not any(d.metadata.get("source") == "calculator:ast" for d in effective_docs):
+            calc_doc = Document(
+                page_content=f"Deterministic AST Calculation: {calc_result.formula_summary}",
+                metadata={
+                    "source": "calculator:ast",
+                    "title": "Deterministic Financial Calculator",
+                    "type": "calculation",
+                    "trust_tier": "deterministic_math",
+                },
+            )
+            effective_docs.append(calc_doc)
+            citations = build_structured_citations(effective_docs)
+            calc_added = True
+
+        context = format_documents_context(effective_docs)
         try:
-            draft = generator_chain.invoke({"question": question, "context": context})
+            draft = normalize_citation_tags(
+                generator_chain.invoke({"question": question, "context": context})
+            )
         except Exception:
             logger.exception("Generator chain failed.")
             draft = "I encountered an error while generating the answer. Please try again."
 
-        return {"draft_generation": draft, "citations": citations}
+        out: AgentState = {"draft_generation": draft, "citations": citations}
+        if calc_added:
+            out["documents"] = effective_docs
+            out["all_documents"] = effective_docs
+        return out
 
     return generate
 
@@ -853,7 +926,12 @@ def _make_verify_answer(answer_grader):
             }
 
         # Stage 1: Programmatic citation & numeric exactness check (zero LLM cost).
-        numeric_report = verify_citations_and_numbers(draft, citations, docs)
+        numeric_report = verify_citations_and_numbers(
+            draft,
+            citations,
+            docs,
+            require_citations=True,
+        )
         if not numeric_report.passed:
             logger.warning("Programmatic verification failed: %s", numeric_report.reasoning)
             return {
@@ -892,16 +970,17 @@ def _make_finalize_answer(
     prompt_fingerprint: str = "",
     model_fingerprint: str = "",
 ):
-    def finalize_answer(state: AgentState) -> AgentState:
-        draft = state.get("draft_generation", "").strip()
+    def finalize_answer(state: AgentState, config: RunnableConfig = None) -> AgentState:  # type: ignore[assignment]
+        draft = normalize_citation_tags(state.get("draft_generation", "").strip())
         passed = bool(state.get("verification_passed", False))
         documents = state.get("documents") or state.get("all_documents") or []
         citations = state.get("citations") or build_structured_citations(documents)
         route = state.get("route", "simple")
         question = state["question"]
+        disable_cache = bool((config or {}).get("configurable", {}).get("disable_cache", False))
 
         final_answer = draft or "No answer generated."
-        if passed and documents:
+        if passed and documents and not disable_cache:
             query_cache.set(
                 question,
                 final_answer,
@@ -977,8 +1056,20 @@ def _route_after_verification(state: AgentState) -> Literal["finalize_answer", "
 def ask_human_consent(state: AgentState, config: RunnableConfig) -> AgentState:
     from langgraph.types import interrupt
 
-    if config.get("configurable", {}).get("skip_human_consent", False):
-        return {"route": "surf"}
+    configurable = config.get("configurable", {})
+    if configurable.get("disable_web_search", False):
+        return {
+            "human_consent": False,
+            "consent_cancelled": False,
+            "web_search_attempted": True,
+        }
+
+    if configurable.get("skip_human_consent", False):
+        return {
+            "human_consent": True,
+            "consent_cancelled": False,
+            "web_search_used": True,
+        }
 
     current_query = state.get("current_query") or state.get("question", "your question")
     original_question = state.get("question", "")
@@ -1004,14 +1095,19 @@ def ask_human_consent(state: AgentState, config: RunnableConfig) -> AgentState:
             edited_query = raw_edited.strip()[:350]
 
     if approved:
-        update: AgentState = {"route": "surf"}
+        update: AgentState = {
+            "human_consent": True,
+            "consent_cancelled": False,
+            "web_search_used": True,
+        }
         if edited_query:
             update["question"] = edited_query
             update["current_query"] = edited_query
         return update
     cancel_msg = "Search cancelled by user."
     return {
-        "route": "cancel",
+        "human_consent": False,
+        "consent_cancelled": True,
         "generation": cancel_msg,
         "chat_history": [AIMessage(content=cancel_msg)],
     }
@@ -1056,6 +1152,7 @@ def _make_surf_and_ingest_node(analyzer_chain):
             "retry_count": 0,
             "current_query": search_query,
             "web_search_attempted": True,
+            "web_search_used": True,
             "cache_revision": query_cache.get_scope_revision(session_id),
         }
 
@@ -1063,7 +1160,9 @@ def _make_surf_and_ingest_node(analyzer_chain):
 
 
 def _should_surf_or_end(state: AgentState) -> Literal["surf_and_ingest_node", "END"]:
-    return "surf_and_ingest_node" if state.get("route") == "surf" else "END"
+    if state.get("human_consent") and not state.get("consent_cancelled"):
+        return "surf_and_ingest_node"
+    return "END"
 
 
 # ======================================================================
