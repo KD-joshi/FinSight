@@ -352,7 +352,7 @@ def run_evaluation(
     predictions_out: Path | None = None,
     predictions_in: Path | None = None,
 ) -> dict[str, Any]:
-    eval_path = dataset_path or (settings.project_root / "data" / "eval" / "synthetic_eval_dataset.csv")
+    eval_path = dataset_path or (settings.project_root / "data" / "eval" / "golden_dataset.jsonl")
     output_csv = out_path or (settings.project_root / "data" / "eval" / "evaluation_results.csv")
     target_namespace = namespace or settings.default_corpus_namespace
 

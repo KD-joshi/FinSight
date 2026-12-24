@@ -67,15 +67,24 @@ def document_retrieval_evaluator(run, example) -> EvaluationResult:
     return EvaluationResult(key="has_context", score=score)
 
 
-def run_evaluation(dataset_name: str = "FinSight Synthetic Dataset") -> None:
-    eval_dataset_path = settings.project_root / "data" / "eval" / "synthetic_eval_dataset.csv"
+def run_evaluation(dataset_name: str = "FinSight Golden Dataset") -> None:
+    import json
+
+    eval_dataset_path = settings.project_root / "data" / "eval" / "golden_dataset.jsonl"
     if not eval_dataset_path.exists():
         logger.error("Dataset not found at %s", eval_dataset_path)
         return
 
     client = Client()
-    logger.info("Loading test dataset...")
-    df = pd.read_csv(eval_dataset_path)
+    logger.info("Loading test dataset from %s...", eval_dataset_path)
+    if eval_dataset_path.suffix.lower() == ".jsonl":
+        rows = [
+            json.loads(line)
+            for line in eval_dataset_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    else:
+        rows = pd.read_csv(eval_dataset_path).to_dict(orient="records")
 
     logger.info("Checking dataset '%s' in LangSmith...", dataset_name)
     try:
@@ -84,10 +93,13 @@ def run_evaluation(dataset_name: str = "FinSight Synthetic Dataset") -> None:
     except Exception:
         dataset = client.create_dataset(
             dataset_name=dataset_name,
-            description="Synthetic dataset for evaluating FinSight RAG agent",
+            description="Golden dataset for evaluating FinSight RAG agent",
         )
-        inputs = [{"question": row["question"]} for _, row in df.iterrows()]
-        outputs = [{"ground_truth": row.get("ground_truth", "")} for _, row in df.iterrows()]
+        inputs = [{"question": row["question"]} for row in rows]
+        outputs = [
+            {"ground_truth": row.get("reference") or row.get("ground_truth", "")}
+            for row in rows
+        ]
         client.create_examples(
             inputs=inputs,
             outputs=outputs,
@@ -101,11 +113,10 @@ def run_evaluation(dataset_name: str = "FinSight Synthetic Dataset") -> None:
         data=dataset_name,
         evaluators=[answer_length_evaluator, document_retrieval_evaluator],
         experiment_prefix="finsight-agent-eval",
-        # Kept at 1 until Phase 2 isolates FlashRank behind a thread-safe lock/service.
-        max_concurrency=1,
+        max_concurrency=2,
     )
     logger.info("Evaluation complete! View results at https://smith.langchain.com")
 
 
 if __name__ == "__main__":
-    run_evaluation("FinSight Varied Dataset")
+    run_evaluation("FinSight Golden Dataset")
